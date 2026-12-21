@@ -1,19 +1,11 @@
 
-# config.py
-
 MODEL_PATHS = {
-    "target": "/your_path/Qwen3-8B",
-    "draft_06b": "/your_path/Qwen3-0.6B",
-    "draft_17b": "/your_path/Qwen3-1.7B",
-    "eagle3": "/your_path/Qwen3-8B-speculator.eagle3",
+    "target": "/workspace/models/Qwen3-8B",
+    "draft_06b": "/workspace/models/Qwen3-0.6B",
+    "draft_17b": "/workspace/models/Qwen3-1.7B",
+    "eagle3": "/workspace/models/Qwen3-8B-speculator.eagle3",
 }
 
-# Alpaca 数据集
-DATASET_PATH = "./Alpaca.parquet"
-
-MAX_SAMPLES = 300
-
-# 推理配置
 VLLM_CONFIG = {
     "dtype": "bfloat16",
     "tensor_parallel_size": 1,
@@ -24,8 +16,6 @@ VLLM_CONFIG = {
 }
 
 SPECULATIVE_CONFIGS = {
-    "baseline": None,
-
     "classic_06b": {
         "method": "draft_model",
         "model": MODEL_PATHS["draft_06b"],
@@ -48,6 +38,7 @@ SPECULATIVE_CONFIGS = {
 MAX_NEW_TOKENS = 256
 
 WARMUP_ROUNDS = 1
+
 TEST_ROUNDS = 5
 
 RESULT_DIR = "./results"
