@@ -1,7 +1,7 @@
-
 # ============================================================
 # config.py
 # Qwen3-8B Speculative Decoding Benchmark
+# vLLM 0.27.1
 # ============================================================
 
 # 1. Local Model Paths
@@ -9,92 +9,43 @@ MODEL_PATHS = {
     "target": "/workspace/models/Qwen3-8B",
     "draft_06b": "/workspace/models/Qwen3-0.6B",
     "draft_17b": "/workspace/models/Qwen3-1.7B",
-    "eagle3": "/workspace/models/Qwen3-8B-speculator.eagle3",
+    # EAGLE-3 speculator 路径请按实际 checkpoint 填写
+    # 例如 Tengyunw/qwen3_8b_eagle3 下载到本地的目录
+    "eagle3": "/workspace/models/Qwen3-8B-EAGLE3",
 }
 
+# 2. Dataset
+ALPACA_PARQUET = "/workspace/data/alpaca.parquet"
+NUM_SAMPLES = 500  # 固定前 500 条
 
-# 2. vLLM Configuration
-VLLM_CONFIG = {
-    "dtype": "bfloat16",
-    "tensor_parallel_size": 1,
-    "gpu_memory_utilization": 0.90,
-    "max_model_len": 4096,
-    "max_num_seqs": 4,
-    "trust_remote_code": True,
-}
-
-
-# 3. Speculative Decoding Configuration
-SPECULATIVE_CONFIGS = {
-
-    "classic_06b": {
-        "method": "draft_model",
-        "model": MODEL_PATHS["draft_06b"],
-        "num_speculative_tokens": 5,
-    },
-
-    "classic_17b": {
-        "method": "draft_model",
-        "model": MODEL_PATHS["draft_17b"],
-        "num_speculative_tokens": 5,
-    },
-
-    "eagle3": {
-        "method": "eagle3",
-        "model": MODEL_PATHS["eagle3"],
-        "num_speculative_tokens": 3,
-    },
-
-}
-
-
-# 4. Dataset Configuration
-DATASET_PATH = "./Alpaca.parquet"
-
-MAX_SAMPLES = 500
-
-RANDOM_SEED = 42
-
-
-# 5. Generation Configuration
-MAX_NEW_TOKENS = 256
-
-TEMPERATURE = 0.0
-
-IGNORE_EOS = False
-
-
-# 6. Benchmark Configuration
-WARMUP_ROUNDS = 1
-
-TEST_ROUNDS = 3
-
-RESULT_DIR = "./results"
-
-
-# 7. GPU Monitoring
-GPU_DEVICE_INDEX = 0
-
-GPU_SAMPLE_INTERVAL = 0.2
-
-ENABLE_GPU_MONITOR = True
-
-
-# 8. Experiment Names
-EXPERIMENT_NAMES = [
-    "Baseline",
-    "Classic_06B",
-    "Classic_17B",
-    "EAGLE3",
+# 3. Experiments: 4 groups × 3 formal runs
+EXPERIMENTS = [
+    {"name": "baseline",     "method": None,          "draft_key": None,        "num_spec_tokens": 0},
+    {"name": "draft_06b",    "method": "draft_model", "draft_key": "draft_06b", "num_spec_tokens": 5},
+    {"name": "draft_17b",    "method": "draft_model", "draft_key": "draft_17b", "num_spec_tokens": 5},
+    {"name": "eagle3_8b",    "method": "eagle3",      "draft_key": "eagle3",    "num_spec_tokens": 3},
 ]
 
+NUM_RUNS = 3  # 每组正式运行 3 轮
 
-# 9. Metrics
-METRICS = [
-    "TPOT_ms",
-    "Output_TPS",
-    "Acceptance_Rate_percent",
-    "Acceptance_Length",
-    "GPU_Memory_GB",
-    "TPOT_Speedup",
+# 4. Generation defaults
+MAX_NEW_TOKENS = 256
+TEMPERATURE = 0.0
+TOP_P = 1.0
+SEED = 42  # vLLM 0.27.1 使用 seed 保证可复现
+
+# 5. Output
+OUTPUT_DIR = "./results"
+CSV_FILE = f"{OUTPUT_DIR}/benchmark_results.csv"
+JSON_FILE = f"{OUTPUT_DIR}/benchmark_results.json"
+LOG_FILE = f"{OUTPUT_DIR}/benchmark.log"
+
+# 6. Six core metric keys
+CORE_METRICS = [
+    "num_drafts",
+    "num_draft_tokens",
+    "num_accepted_tokens",
+    "draft_acceptance_rate",
+    "mean_acceptance_length",
+    "output_throughput_tok_s",
 ]
