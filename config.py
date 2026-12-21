@@ -1,4 +1,10 @@
 
+# ============================================================
+# config.py
+# Qwen3-8B Speculative Decoding Benchmark
+# ============================================================
+
+# 1. Local Model Paths
 MODEL_PATHS = {
     "target": "/workspace/models/Qwen3-8B",
     "draft_06b": "/workspace/models/Qwen3-0.6B",
@@ -6,6 +12,8 @@ MODEL_PATHS = {
     "eagle3": "/workspace/models/Qwen3-8B-speculator.eagle3",
 }
 
+
+# 2. vLLM Configuration
 VLLM_CONFIG = {
     "dtype": "bfloat16",
     "tensor_parallel_size": 1,
@@ -15,7 +23,10 @@ VLLM_CONFIG = {
     "trust_remote_code": True,
 }
 
+
+# 3. Speculative Decoding Configuration
 SPECULATIVE_CONFIGS = {
+
     "classic_06b": {
         "method": "draft_model",
         "model": MODEL_PATHS["draft_06b"],
@@ -33,12 +44,57 @@ SPECULATIVE_CONFIGS = {
         "model": MODEL_PATHS["eagle3"],
         "num_speculative_tokens": 3,
     },
+
 }
 
+
+# 4. Dataset Configuration
+DATASET_PATH = "./Alpaca.parquet"
+
+MAX_SAMPLES = 500
+
+RANDOM_SEED = 42
+
+
+# 5. Generation Configuration
 MAX_NEW_TOKENS = 256
 
+TEMPERATURE = 0.0
+
+IGNORE_EOS = False
+
+
+# 6. Benchmark Configuration
 WARMUP_ROUNDS = 1
 
-TEST_ROUNDS = 5
+TEST_ROUNDS = 3
 
 RESULT_DIR = "./results"
+
+
+# 7. GPU Monitoring
+GPU_DEVICE_INDEX = 0
+
+GPU_SAMPLE_INTERVAL = 0.2
+
+ENABLE_GPU_MONITOR = True
+
+
+# 8. Experiment Names
+EXPERIMENT_NAMES = [
+    "Baseline",
+    "Classic_06B",
+    "Classic_17B",
+    "EAGLE3",
+]
+
+
+# 9. Metrics
+METRICS = [
+    "TPOT_ms",
+    "Output_TPS",
+    "Acceptance_Rate_percent",
+    "Acceptance_Length",
+    "GPU_Memory_GB",
+    "TPOT_Speedup",
+]
