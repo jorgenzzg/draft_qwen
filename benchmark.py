@@ -1,11 +1,20 @@
 
-# benchmark.py
+# ============================================================
+# Qwen3-8B Speculative Decoding Benchmark
+# Part 1: Imports and Configuration
+# ============================================================
 
 import os
 import gc
 import csv
 import json
 import time
+import random
+import threading
+import statistics
+import traceback
+
+import pandas as pd
 import torch
 
 from vllm import LLM, SamplingParams
@@ -15,313 +24,1181 @@ from config import (
     VLLM_CONFIG,
     SPECULATIVE_CONFIGS,
     MAX_NEW_TOKENS,
-    TEMPERATURE,
-    TOP_P,
     WARMUP_ROUNDS,
     TEST_ROUNDS,
     RESULT_DIR,
 )
 
 
-# ==========================================
-# 1. 测试数据
-# ==========================================
+# ============================================================
+# 1. Experiment Settings
+# ============================================================
 
-PROMPTS = [
-    "Explain the architecture of Transformer models.",
-    "What is speculative decoding in large language models?",
-    "Explain how GPU memory management works.",
-    "Describe the differences between CNN and Transformer.",
-    "What are the advantages of distributed computing?",
-    "Explain the attention mechanism in detail.",
-    "How does KV Cache accelerate LLM inference?",
-    "Describe the architecture of an LLM inference engine.",
-    "What is the difference between prefill and decode?",
-    "Explain how CUDA kernels improve GPU performance.",
-    "What are the main challenges of LLM deployment?",
-    "Explain the principle of autoregressive generation.",
+DATASET_PATH = "./Alpaca.parquet"
+
+MAX_SAMPLES = 300
+
+RANDOM_SEED = 42
+
+GPU_SAMPLE_INTERVAL = 0.2
+
+ENABLE_GPU_MONITOR = True
+
+
+# ============================================================
+# 2. Create Directories
+# ============================================================
+
+os.makedirs(RESULT_DIR, exist_ok=True)
+
+os.makedirs("./logs", exist_ok=True)
+
+
+# ============================================================
+# 3. Four Experiments
+# ============================================================
+
+EXPERIMENTS = [
+
+    {
+        "name": "Baseline",
+        "method": "baseline",
+        "config": None,
+    },
+
+    {
+        "name": "Classic_06B",
+        "method": "draft_model",
+        "config": SPECULATIVE_CONFIGS["classic_06b"],
+    },
+
+    {
+        "name": "Classic_17B",
+        "method": "draft_model",
+        "config": SPECULATIVE_CONFIGS["classic_17b"],
+    },
+
+    {
+        "name": "EAGLE3",
+        "method": "eagle3",
+        "config": SPECULATIVE_CONFIGS["eagle3"],
+    },
+
 ]
 
 
-# ==========================================
-# 2. 检查模型路径
-# ==========================================
+# ============================================================
+# 4. Logging Function
+# ============================================================
+
+def log(message, experiment=None):
+
+    timestamp = time.strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+    output = f"[{timestamp}] {message}"
+
+    print(output, flush=True)
+
+    if experiment:
+
+        log_path = os.path.join(
+            "./logs",
+            f"{experiment}.log"
+        )
+
+        with open(
+            log_path,
+            "a",
+            encoding="utf-8"
+        ) as f:
+
+            f.write(output + "\n")
+
+
+# ============================================================
+# 5. Check Local Models
+# ============================================================
 
 def check_models():
 
-    for name, path in MODEL_PATHS.items():
+    log("Checking local models...")
 
-        if not os.path.exists(path):
-            raise FileNotFoundError(
-                f"Model not found: {name} -> {path}"
+    required_models = [
+        "target",
+        "draft_06b",
+        "draft_17b",
+        "eagle3",
+    ]
+
+    for key in required_models:
+
+        if key not in MODEL_PATHS:
+
+            raise KeyError(
+                f"MODEL_PATHS missing: {key}"
             )
 
-        if not os.path.isfile(
-            os.path.join(path, "config.json")
-        ):
+        path = MODEL_PATHS[key]
+
+        if not os.path.isdir(path):
+
             raise FileNotFoundError(
-                f"config.json missing: {path}"
+                f"Model directory not found: {path}"
             )
 
-        print(f"[OK] {name}: {path}")
+        config_path = os.path.join(
+            path,
+            "config.json"
+        )
+
+        if not os.path.isfile(config_path):
+
+            raise FileNotFoundError(
+                f"Missing config.json: {path}"
+            )
+
+        log(f"[OK] {key}: {path}")
+
+    log("All model directories checked.")
 
 
-# ==========================================
-# 3. GPU 信息
-# ==========================================
+# ============================================================
+# End of Part 1
+# ============================================================
 
-def get_gpu_memory():
-
-    if not torch.cuda.is_available():
-        return None
-
-    torch.cuda.synchronize()
-
-    return {
-        "allocated_gb": round(
-            torch.cuda.memory_allocated() / 1024**3, 3
-        ),
-
-        "reserved_gb": round(
-            torch.cuda.memory_reserved() / 1024**3, 3
-        ),
-
-        "peak_allocated_gb": round(
-            torch.cuda.max_memory_allocated() / 1024**3, 3
-        ),
-    }
+# ============================================================
+# Part 2: Dataset Loading and GPU Monitoring
+# ============================================================
 
 
-# ==========================================
-# 4. 加载模型
-# ==========================================
+# ============================================================
+# 6. Load Alpaca Dataset
+# ============================================================
 
-def load_llm(speculative_config):
+def load_alpaca_dataset():
+
+    log("Loading Alpaca dataset...")
+
+    if not os.path.isfile(DATASET_PATH):
+
+        raise FileNotFoundError(
+            f"Dataset not found: {DATASET_PATH}"
+        )
+
+    df = pd.read_parquet(DATASET_PATH)
+
+    log(f"Dataset rows: {len(df)}")
+
+    log(
+        f"Dataset columns: {df.columns.tolist()}"
+    )
+
+    if "instruction" not in df.columns:
+
+        raise ValueError(
+            "Dataset must contain instruction column."
+        )
+
+    random.seed(RANDOM_SEED)
+
+    indices = list(range(len(df)))
+
+    random.shuffle(indices)
+
+    prompts = []
+
+    for index in indices:
+
+        row = df.iloc[index]
+
+        instruction = row.get(
+            "instruction",
+            ""
+        )
+
+        extra_input = row.get(
+            "input",
+            ""
+        )
+
+        if pd.isna(instruction):
+            continue
+
+        instruction = str(
+            instruction
+        ).strip()
+
+        if not instruction:
+            continue
+
+        if pd.isna(extra_input):
+            extra_input = ""
+        else:
+            extra_input = str(
+                extra_input
+            ).strip()
+
+        if extra_input:
+
+            prompt = (
+                instruction
+                + "\n\nInput:\n"
+                + extra_input
+            )
+
+        else:
+
+            prompt = instruction
+
+        prompts.append(prompt)
+
+        if len(prompts) >= MAX_SAMPLES:
+
+            break
+
+    if not prompts:
+
+        raise ValueError(
+            "No valid prompts found in dataset."
+        )
+
+    log(
+        f"Successfully loaded {len(prompts)} prompts."
+    )
+
+    return prompts
+
+
+# ============================================================
+# 7. GPU Monitoring Class
+# ============================================================
+
+class GPUMonitor:
+
+    def __init__(self):
+
+        self.running = False
+
+        self.thread = None
+
+        self.memory_samples = []
+
+        self.util_samples = []
+
+        self.handles = []
+
+        self.nvml = None
+
+    # --------------------------------------------------------
+    # Start GPU monitoring
+    # --------------------------------------------------------
+
+    def start(self):
+
+        if not ENABLE_GPU_MONITOR:
+
+            return
+
+        try:
+
+            import pynvml
+
+            self.nvml = pynvml
+
+            pynvml.nvmlInit()
+
+            device_count = (
+                pynvml.nvmlDeviceGetCount()
+            )
+
+            for i in range(device_count):
+
+                handle = (
+                    pynvml.nvmlDeviceGetHandleByIndex(i)
+                )
+
+                self.handles.append(handle)
+
+            self.running = True
+
+            self.thread = threading.Thread(
+                target=self.monitor,
+                daemon=True
+            )
+
+            self.thread.start()
+
+            log("GPU monitoring started.")
+
+        except Exception as e:
+
+            log(
+                f"GPU monitoring unavailable: {e}"
+            )
+
+            self.nvml = None
+
+    # --------------------------------------------------------
+    # Monitoring loop
+    # --------------------------------------------------------
+
+    def monitor(self):
+
+        while self.running:
+
+            for handle in self.handles:
+
+                try:
+
+                    memory = (
+                        self.nvml.nvmlDeviceGetMemoryInfo(
+                            handle
+                        )
+                    )
+
+                    utilization = (
+                        self.nvml.nvmlDeviceGetUtilizationRates(
+                            handle
+                        )
+                    )
+
+                    memory_gb = (
+                        memory.used / (1024 ** 3)
+                    )
+
+                    gpu_util = utilization.gpu
+
+                    self.memory_samples.append(
+                        memory_gb
+                    )
+
+                    self.util_samples.append(
+                        gpu_util
+                    )
+
+                except Exception:
+
+                    pass
+
+            time.sleep(
+                GPU_SAMPLE_INTERVAL
+            )
+
+    # --------------------------------------------------------
+    # Stop monitoring and return metrics
+    # --------------------------------------------------------
+
+    def stop(self):
+
+        if self.nvml is None:
+
+            return {}
+
+        self.running = False
+
+        if self.thread is not None:
+
+            self.thread.join(
+                timeout=2
+            )
+
+        result = {}
+
+        if self.memory_samples:
+
+            result["gpu_memory_peak_gb"] = round(
+                max(self.memory_samples),
+                3
+            )
+
+            result["gpu_memory_avg_gb"] = round(
+                statistics.mean(
+                    self.memory_samples
+                ),
+                3
+            )
+
+        if self.util_samples:
+
+            result["gpu_utilization_avg_percent"] = round(
+                statistics.mean(
+                    self.util_samples
+                ),
+                2
+            )
+
+            result["gpu_utilization_peak_percent"] = (
+                max(self.util_samples)
+            )
+
+        try:
+
+            self.nvml.nvmlShutdown()
+
+        except Exception:
+
+            pass
+
+        return result
+
+
+# ============================================================
+# End of Part 2
+# ============================================================
+
+# ============================================================
+# Part 3: Model Loading and Inference
+# ============================================================
+
+
+# ============================================================
+# 8. Load Target Model and Speculative Configuration
+# ============================================================
+
+def load_model(experiment):
+
+    name = experiment["name"]
 
     kwargs = VLLM_CONFIG.copy()
 
+    # Target model
     kwargs["model"] = MODEL_PATHS["target"]
 
-    if speculative_config is not None:
-        kwargs["speculative_config"] = speculative_config
+    kwargs["seed"] = RANDOM_SEED
 
-    print("\nLoading Target Model...")
-    print("Speculative Config:", speculative_config)
+    # Enable speculative decoding
+    if experiment["config"] is not None:
 
-    start = time.perf_counter()
+        kwargs["speculative_config"] = (
+            experiment["config"]
+        )
+
+    log(
+        f"Loading experiment: {name}",
+        name
+    )
+
+    log(
+        f"Target model: {MODEL_PATHS['target']}",
+        name
+    )
+
+    if experiment["config"] is not None:
+
+        log(
+            f"Speculative config: {experiment['config']}",
+            name
+        )
+
+    start_time = time.perf_counter()
 
     llm = LLM(**kwargs)
 
-    load_time = time.perf_counter() - start
+    load_time = (
+        time.perf_counter() - start_time
+    )
 
-    print(f"Model loading time: {load_time:.2f}s")
+    log(
+        f"Model loaded in {load_time:.2f} seconds",
+        name
+    )
 
     return llm, load_time
 
 
-# ==========================================
-# 5. 执行一次 Benchmark
-# ==========================================
+# ============================================================
+# 9. Format Alpaca Prompts
+# ============================================================
 
-def run_benchmark(llm, prompts):
+def format_prompts(llm, raw_prompts):
+
+    tokenizer = llm.get_tokenizer()
+
+    formatted_prompts = []
+
+    for content in raw_prompts:
+
+        messages = [
+            {
+                "role": "user",
+                "content": content,
+            }
+        ]
+
+        try:
+
+            prompt = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+
+        except TypeError:
+
+            prompt = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+
+        formatted_prompts.append(prompt)
+
+    return formatted_prompts
+
+
+# ============================================================
+# 10. Sampling Parameters
+# ============================================================
+
+def get_sampling_params():
 
     sampling_params = SamplingParams(
-        temperature=TEMPERATURE,
-        top_p=TOP_P,
+
+        temperature=0.0,
+
         max_tokens=MAX_NEW_TOKENS,
 
-        # 固定生成长度，避免 EOS 提前结束
         ignore_eos=True,
 
-        seed=42,
+        seed=RANDOM_SEED,
+
     )
 
+    return sampling_params
+
+
+# ============================================================
+# 11. Run One Inference Round
+# ============================================================
+
+def run_one_round(
+    llm,
+    prompts,
+    experiment_name,
+    round_id
+):
+
+    log(
+        f"Starting round {round_id}",
+        experiment_name
+    )
+
+    sampling_params = get_sampling_params()
+
+    # Start GPU monitoring
+    gpu_monitor = GPUMonitor()
+
+    gpu_monitor.start()
+
+    # Synchronize GPU before timing
     if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
+
         torch.cuda.synchronize()
 
-    start = time.perf_counter()
+    start_time = time.perf_counter()
 
+    # Run batch inference
     outputs = llm.generate(
         prompts,
         sampling_params,
         use_tqdm=True,
     )
 
+    # Synchronize GPU after inference
     if torch.cuda.is_available():
+
         torch.cuda.synchronize()
 
-    end = time.perf_counter()
+    end_time = time.perf_counter()
 
-    elapsed = end - start
+    elapsed_time = (
+        end_time - start_time
+    )
 
-    # 统计 Token 数量
+    # Stop GPU monitoring
+    gpu_metrics = gpu_monitor.stop()
+
+    # --------------------------------------------------------
+    # Calculate token statistics
+    # --------------------------------------------------------
+
+    total_input_tokens = 0
+
     total_output_tokens = 0
-    total_prompt_tokens = 0
 
-    for output in outputs:
+    for request in outputs:
 
-        total_prompt_tokens += len(
-            output.prompt_token_ids
+        total_input_tokens += len(
+            request.prompt_token_ids
         )
 
-        total_output_tokens += len(
-            output.outputs[0].token_ids
-        )
+        if request.outputs:
 
-    num_requests = len(outputs)
+            total_output_tokens += len(
+                request.outputs[0].token_ids
+            )
 
-    output_throughput = (
-        total_output_tokens / elapsed
+    request_count = len(outputs)
+
+    # --------------------------------------------------------
+    # Output TPS
+    # --------------------------------------------------------
+
+    output_tps = (
+
+        total_output_tokens / elapsed_time
+
+        if elapsed_time > 0
+
+        else 0
+
     )
 
-    request_throughput = (
-        num_requests / elapsed
+    # --------------------------------------------------------
+    # Request TPS
+    # --------------------------------------------------------
+
+    request_tps = (
+
+        request_count / elapsed_time
+
+        if elapsed_time > 0
+
+        else 0
+
     )
 
-    avg_output_tokens = (
-        total_output_tokens / num_requests
+    # --------------------------------------------------------
+    # Batch Amortized Token Time
+    #
+    # Important:
+    # This is NOT strict request-level TPOT.
+    # --------------------------------------------------------
+
+    batch_token_time_ms = (
+
+        elapsed_time * 1000 / total_output_tokens
+
+        if total_output_tokens > 0
+
+        else None
+
     )
 
-    avg_request_time = (
-        elapsed / num_requests
-    )
-
-    tpot_approx = (
-        elapsed * 1000 / total_output_tokens
-    )
-
-    gpu_memory = get_gpu_memory()
+    # --------------------------------------------------------
+    # Result dictionary
+    # --------------------------------------------------------
 
     result = {
-        "elapsed_seconds": round(elapsed, 4),
 
-        "num_requests": num_requests,
+        "experiment": experiment_name,
 
-        "total_prompt_tokens": total_prompt_tokens,
+        "round": round_id,
 
-        "total_output_tokens": total_output_tokens,
+        "request_count": request_count,
 
-        "avg_output_tokens": round(
-            avg_output_tokens, 2
+        "elapsed_seconds": round(
+            elapsed_time,
+            4
         ),
 
-        "output_throughput": round(
-            output_throughput, 2
+        "input_tokens": total_input_tokens,
+
+        "output_tokens": total_output_tokens,
+
+        "output_tps": round(
+            output_tps,
+            3
         ),
 
-        "request_throughput": round(
-            request_throughput, 4
+        "request_tps": round(
+            request_tps,
+            4
         ),
 
-        "batch_time_per_request_ms": round(
-            avg_request_time * 1000, 2
+        "batch_amortized_token_time_ms": (
+
+            round(
+                batch_token_time_ms,
+                4
+            )
+
+            if batch_token_time_ms is not None
+
+            else None
+
         ),
 
-        "tpot_approx_ms": round(
-            tpot_approx, 4
-        ),
+        # Not measured by offline LLM.generate()
+        "ttft_ms": None,
 
-        "gpu_memory": gpu_memory,
+        "tpot_ms": None,
+
+        "e2e_request_ms": None,
+
+        "acceptance_rate_percent": None,
+
+        "acceptance_length": None,
+
+        **gpu_metrics,
+
     }
+
+    log(
+        json.dumps(
+            result,
+            ensure_ascii=False
+        ),
+        experiment_name
+    )
 
     return result
 
 
-# ==========================================
-# 6. 单组实验
-# ==========================================
+# ============================================================
+# 12. Run One Complete Experiment
+# ============================================================
 
-def run_experiment(name, speculative_config):
+def run_experiment(
+    experiment,
+    raw_prompts
+):
 
-    print("\n" + "=" * 60)
-    print(f"Starting Experiment: {name}")
-    print("=" * 60)
+    name = experiment["name"]
 
-    # 清理 GPU
-    gc.collect()
-
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    llm, load_time = load_llm(
-        speculative_config
+    log(
+        "=" * 60,
+        name
     )
 
-    # Warmup
-    print("\nWarmup...")
+    log(
+        f"Experiment: {name}",
+        name
+    )
 
-    for i in range(WARMUP_ROUNDS):
+    llm = None
 
-        run_benchmark(
-            llm,
-            PROMPTS[:2]
+    results = []
+
+    try:
+
+        # Clear previous resources
+        gc.collect()
+
+        if torch.cuda.is_available():
+
+            torch.cuda.empty_cache()
+
+        # Load model
+        llm, load_time = load_model(
+            experiment
         )
 
-    # 正式实验
-    round_results = []
+        # Format prompts
+        prompts = format_prompts(
+            llm,
+            raw_prompts
+        )
 
-    for i in range(TEST_ROUNDS):
+        # Calculate input token lengths
+        tokenizer = llm.get_tokenizer()
+
+        prompt_lengths = [
+
+            len(
+                tokenizer.encode(
+                    prompt,
+                    add_special_tokens=False
+                )
+            )
+
+            for prompt in prompts
+
+        ]
+
+        log(
+            f"Prompt count: {len(prompts)}",
+            name
+        )
+
+        log(
+            f"Average prompt length: "
+            f"{statistics.mean(prompt_lengths):.2f} tokens",
+            name
+        )
+
+        # ----------------------------------------------------
+        # Warmup
+        # ----------------------------------------------------
+
+        log(
+            "Starting warmup...",
+            name
+        )
+
+        warmup_prompts = prompts[
+            :min(4, len(prompts))
+        ]
+
+        for i in range(WARMUP_ROUNDS):
+
+            run_one_round(
+
+                llm,
+
+                warmup_prompts,
+
+                name + "_warmup",
+
+                i + 1
+
+            )
+
+        # ----------------------------------------------------
+        # Formal benchmark
+        # ----------------------------------------------------
+
+        log(
+            "Starting formal benchmark...",
+            name
+        )
+
+        for i in range(TEST_ROUNDS):
+
+            result = run_one_round(
+
+                llm,
+
+                prompts,
+
+                name,
+
+                i + 1
+
+            )
+
+            result["model_load_time_seconds"] = round(
+                load_time,
+                3
+            )
+
+            result["prompt_count"] = len(
+                prompts
+            )
+
+            result["avg_prompt_tokens"] = round(
+                statistics.mean(prompt_lengths),
+                2
+            )
+
+            results.append(result)
+
+        log(
+            f"Experiment {name} completed.",
+            name
+        )
+
+        return results
+
+    finally:
+
+        # Release model resources
+        if llm is not None:
+
+            del llm
+
+        gc.collect()
+
+        if torch.cuda.is_available():
+
+            torch.cuda.empty_cache()
+
+            torch.cuda.synchronize()
+
+        log(
+            "Model resources released.",
+            name
+        )
+
+
+# ============================================================
+# End of Part 3
+# ============================================================
+
+# ============================================================
+# Part 4: Experiment Statistics and Metrics
+# ============================================================
+
+
+# ============================================================
+# 13. Calculate Mean
+# ============================================================
+
+def mean_metric(rows, key):
+
+    values = [
+
+        row[key]
+
+        for row in rows
+
+        if row.get(key) is not None
+
+    ]
+
+    if not values:
+
+        return None
+
+    return statistics.mean(values)
+
+
+# ============================================================
+# 14. Calculate Standard Deviation
+# ============================================================
+
+def std_metric(rows, key):
+
+    values = [
+
+        row[key]
+
+        for row in rows
+
+        if row.get(key) is not None
+
+    ]
+
+    if len(values) < 2:
+
+        return None
+
+    return statistics.stdev(values)
+
+
+# ============================================================
+# 15. Calculate Maximum
+# ============================================================
+
+def max_metric(rows, key):
+
+    values = [
+
+        row[key]
+
+        for row in rows
+
+        if row.get(key) is not None
+
+    ]
+
+    if not values:
+
+        return None
+
+    return max(values)
+
+
+# ============================================================
+# 16. Generate Experiment Summary
+# ============================================================
+
+def summarize(all_results):
+
+    summary = {}
+
+    for name, rows in all_results.items():
+
+        summary[name] = {
+
+            # Output TPS
+            "Output_TPS": mean_metric(
+                rows,
+                "output_tps"
+            ),
+
+            "Output_TPS_Std": std_metric(
+                rows,
+                "output_tps"
+            ),
+
+            # Request TPS
+            "Request_TPS": mean_metric(
+                rows,
+                "request_tps"
+            ),
+
+            # Batch Amortized Token Time
+            "Batch_Amortized_Token_Time_ms": mean_metric(
+                rows,
+                "batch_amortized_token_time_ms"
+            ),
+
+            # GPU Memory
+            "GPU_Memory_GB": max_metric(
+                rows,
+                "gpu_memory_peak_gb"
+            ),
+
+            # GPU Utilization
+            "GPU_Utilization_Percent": mean_metric(
+                rows,
+                "gpu_utilization_avg_percent"
+            ),
+
+            # Not collected yet
+            "TTFT_ms": None,
+
+            "TPOT_ms": None,
+
+            "E2E_ms": None,
+
+            "Acceptance_Rate_Percent": None,
+
+            "Acceptance_Length": None,
+
+            "Throughput_Speedup": None,
+
+            "TPOT_Speedup": None,
+
+            "E2E_Speedup": None,
+
+        }
+
+    # ========================================================
+    # 17. Calculate Throughput Speedup
+    # ========================================================
+
+    baseline_tps = summary.get(
+        "Baseline",
+        {}
+    ).get(
+        "Output_TPS"
+    )
+
+    if baseline_tps and baseline_tps > 0:
+
+        for name in summary:
+
+            current_tps = summary[name][
+                "Output_TPS"
+            ]
+
+            if current_tps is not None:
+
+                summary[name][
+                    "Throughput_Speedup"
+                ] = round(
+                    current_tps / baseline_tps,
+                    4
+                )
+
+    return summary
+
+
+# ============================================================
+# 18. Print Experiment Comparison
+# ============================================================
+
+def print_summary(summary):
+
+    print("\n")
+
+    print("=" * 110)
+
+    print(
+        "QWEN3-8B SPECULATIVE DECODING BENCHMARK"
+    )
+
+    print("=" * 110)
+
+    header = (
+
+        f"{'Experiment':<20}"
+
+        f"{'Output TPS':>15}"
+
+        f"{'Request TPS':>15}"
+
+        f"{'GPU Memory':>15}"
+
+        f"{'GPU Util':>15}"
+
+        f"{'Speedup':>15}"
+
+    )
+
+    print(header)
+
+    print("-" * 110)
+
+    for name, data in summary.items():
+
+        tps = data["Output_TPS"]
+
+        request_tps = data["Request_TPS"]
+
+        memory = data["GPU_Memory_GB"]
+
+        utilization = data[
+            "GPU_Utilization_Percent"
+        ]
+
+        speedup = data[
+            "Throughput_Speedup"
+        ]
 
         print(
-            f"\nExperiment {name}: "
-            f"Round {i + 1}/{TEST_ROUNDS}"
+
+            f"{name:<20}"
+
+            f"{str(round(tps, 2) if tps is not None else 'N/A'):>15}"
+
+            f"{str(round(request_tps, 4) if request_tps is not None else 'N/A'):>15}"
+
+            f"{str(round(memory, 2) if memory is not None else 'N/A'):>15}"
+
+            f"{str(round(utilization, 2) if utilization is not None else 'N/A'):>15}"
+
+            f"{str(round(speedup, 3) if speedup is not None else 'N/A'):>15}"
+
         )
 
-        result = run_benchmark(
-            llm,
-            PROMPTS
-        )
-
-        result["experiment"] = name
-        result["round"] = i + 1
-        result["model_load_time"] = round(
-            load_time, 3
-        )
-
-        round_results.append(result)
-
-        print(json.dumps(
-            result,
-            indent=4,
-            ensure_ascii=False
-        ))
-
-    # 释放模型
-    del llm
-
-    gc.collect()
-
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
-
-    return round_results
+    print("=" * 110)
 
 
-# ==========================================
-# 7. 结果保存
-# ==========================================
+# ============================================================
+# End of Part 4
+# =
+# ============================================================
+# Part 5: Save Results and Main
+# ============================================================
+
+
+# ============================================================
+# 19. Save Results to JSON and CSV
+# ============================================================
 
 def save_results(all_results):
 
-    os.makedirs(
-        RESULT_DIR,
-        exist_ok=True
+    summary = summarize(
+        all_results
     )
 
-    json_path = os.path.join(
+    # --------------------------------------------------------
+    # Save raw JSON
+    # --------------------------------------------------------
+
+    raw_json_path = os.path.join(
         RESULT_DIR,
         "results.json"
     )
 
-    csv_path = os.path.join(
-        RESULT_DIR,
-        "results.csv"
-    )
-
     with open(
-        json_path,
+        raw_json_path,
         "w",
         encoding="utf-8"
     ) as f:
@@ -333,90 +1210,235 @@ def save_results(all_results):
             ensure_ascii=False
         )
 
-    # CSV 主要保存标量指标
-    csv_fields = [
+    # --------------------------------------------------------
+    # Save summary JSON
+    # --------------------------------------------------------
+
+    summary_json_path = os.path.join(
+        RESULT_DIR,
+        "summary.json"
+    )
+
+    with open(
+        summary_json_path,
+        "w",
+        encoding="utf-8"
+    ) as f:
+
+        json.dump(
+            summary,
+            f,
+            indent=4,
+            ensure_ascii=False
+        )
+
+    # --------------------------------------------------------
+    # Save raw CSV
+    # --------------------------------------------------------
+
+    raw_rows = []
+
+    for rows in all_results.values():
+
+        raw_rows.extend(rows)
+
+    if raw_rows:
+
+        raw_csv_path = os.path.join(
+            RESULT_DIR,
+            "results.csv"
+        )
+
+        with open(
+            raw_csv_path,
+            "w",
+            newline="",
+            encoding="utf-8-sig"
+        ) as f:
+
+            writer = csv.DictWriter(
+                f,
+                fieldnames=list(
+                    raw_rows[0].keys()
+                )
+            )
+
+            writer.writeheader()
+
+            writer.writerows(
+                raw_rows
+            )
+
+    # --------------------------------------------------------
+    # Save summary CSV
+    # --------------------------------------------------------
+
+    summary_csv_path = os.path.join(
+        RESULT_DIR,
+        "summary.csv"
+    )
+
+    fields = [
+
         "experiment",
-        "round",
-        "elapsed_seconds",
-        "num_requests",
-        "total_prompt_tokens",
-        "total_output_tokens",
-        "avg_output_tokens",
-        "output_throughput",
-        "request_throughput",
-        "batch_time_per_request_ms",
-        "tpot_approx_ms",
-        "model_load_time",
+
+        "Output_TPS",
+
+        "Output_TPS_Std",
+
+        "Request_TPS",
+
+        "Batch_Amortized_Token_Time_ms",
+
+        "GPU_Memory_GB",
+
+        "GPU_Utilization_Percent",
+
+        "TTFT_ms",
+
+        "TPOT_ms",
+
+        "E2E_ms",
+
+        "Acceptance_Rate_Percent",
+
+        "Acceptance_Length",
+
+        "Throughput_Speedup",
+
+        "TPOT_Speedup",
+
+        "E2E_Speedup",
+
     ]
 
     with open(
-        csv_path,
+        summary_csv_path,
         "w",
         newline="",
-        encoding="utf-8"
+        encoding="utf-8-sig"
     ) as f:
 
         writer = csv.DictWriter(
             f,
-            fieldnames=csv_fields
+            fieldnames=fields
         )
 
         writer.writeheader()
 
-        for result in all_results:
+        for name, values in summary.items():
 
             writer.writerow({
-                key: result.get(key)
-                for key in csv_fields
+
+                "experiment": name,
+
+                **values
+
             })
 
-    print("\nResults saved:")
-    print(json_path)
-    print(csv_path)
+    log("Results saved successfully.")
+
+    log(f"Raw CSV: {raw_csv_path}")
+
+    log(f"Summary CSV: {summary_csv_path}")
+
+    return summary
 
 
-# ==========================================
-# 8. 主程序
-# ==========================================
+# ============================================================
+# 20. Main Function
+# ============================================================
 
 def main():
 
+    log("=" * 60)
+
+    log("Qwen3-8B Speculative Decoding Benchmark")
+
+    log("=" * 60)
+
+    # Check model directories
     check_models()
 
-    experiments = [
-        ("Baseline", None),
+    # Load dataset only once
+    prompts = load_alpaca_dataset()
 
-        (
-            "Test_A_Classic_06B",
-            SPECULATIVE_CONFIGS["classic_06b"]
-        ),
+    log(
+        f"Total prompts: {len(prompts)}"
+    )
 
-        (
-            "Test_B_Classic_17B",
-            SPECULATIVE_CONFIGS["classic_17b"]
-        ),
+    all_results = {}
 
-        (
-            "Test_C_EAGLE3",
-            SPECULATIVE_CONFIGS["eagle3"]
-        ),
-    ]
+    # --------------------------------------------------------
+    # Execute four experiments
+    # --------------------------------------------------------
 
-    all_results = []
+    for experiment in EXPERIMENTS:
 
-    for name, config in experiments:
+        name = experiment["name"]
 
-        results = run_experiment(
-            name,
-            config
+        log(
+            f"Starting experiment: {name}"
         )
 
-        all_results.extend(results)
+        try:
 
-        save_results(all_results)
+            results = run_experiment(
+                experiment,
+                prompts
+            )
 
-    print("\nAll experiments completed!")
+            all_results[name] = results
 
+            # Save after each experiment
+            save_results(
+                all_results
+            )
+
+        except Exception:
+
+            log(
+                f"Experiment failed: {name}"
+            )
+
+            traceback.print_exc()
+
+            # Save completed experiments
+            save_results(
+                all_results
+            )
+
+            raise
+
+    # --------------------------------------------------------
+    # Final summary
+    # --------------------------------------------------------
+
+    summary = save_results(
+        all_results
+    )
+
+    print_summary(
+        summary
+    )
+
+    log("=" * 60)
+
+    log("All experiments completed successfully.")
+
+    log("=" * 60)
+
+
+# ============================================================
+# 21. Program Entry
+# ============================================================
 
 if __name__ == "__main__":
+
     main()
+
+
+# ============================================================
+# End of benchmark.py
+# ============================================================
+===========================================================
