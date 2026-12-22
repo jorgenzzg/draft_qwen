@@ -239,6 +239,12 @@ def run_experiment(exp, prompts, gpu_mon):
     # Discard warmup metrics
     llm.get_metrics()
 
+    # ---- 稳定显存采样（warmup 后，正式测试前）----
+    gpu_mon.reset()
+    gpu_mon.sample()
+    stable_gpu_mem = gpu_mon.get_max()
+    logger.info(f"Stable GPU memory after warmup: {stable_gpu_mem:.2f} GB")
+
     # Test rounds
     round_results = []
     for rnd in range(TEST_ROUNDS):
@@ -263,21 +269,10 @@ def run_experiment(exp, prompts, gpu_mon):
             rnd + 1,
             *spec_after,
         )
-        gpu_mon.sample()
-        gpu_mem = gpu_mon.get_max()
+        gpu_mon.sample()  # 继续采样峰值，用于日志监控
+        peak_gpu_mem = gpu_mon.get_max()  # 峰值仅做日志参考
+        gpu_mem = stable_gpu_mem  # 记录值用稳定显存
 
-        # # TPOT
-        # tpot = extract_tpot_ms(outputs)
-        # if tpot is None:
-        #     # Fallback estimation using total output tokens / elapsed
-        #     total_tok = sum(len(o.outputs[0].token_ids) for o in outputs if o.outputs)
-        #     tpot = (elapsed / total_tok * 1000) if total_tok > 0 else None
-        #     if tpot:
-        #         logger.warning(f"Round {rnd+1}: TPOT estimated from batch totals (timestamps unavailable)")
-
-        # # Output TPS
-        # total_tok = sum(len(o.outputs[0].token_ids) for o in outputs if o.outputs)
-        # out_tps = total_tok / elapsed if elapsed > 0 else 0
         # ========================================================
         # Output token count
         # ========================================================
@@ -306,7 +301,6 @@ def run_experiment(exp, prompts, gpu_mon):
             tpot_source = "per_request_timestamp"
         else:
             tpot_source = "unavailable"
-
             if batch_avg_token_latency is not None:
                 logger.warning(
                     f"Round {rnd + 1}: strict TPOT unavailable; "
@@ -322,8 +316,6 @@ def run_experiment(exp, prompts, gpu_mon):
             else None
         )
 
-        # Speculative metrics (delta after this round)
-        #nd, ndt, na = parse_spec_metrics(llm.get_metrics())
         # 计算本轮 delta
         nd = spec_after[0] - spec_before[0]
         ndt = spec_after[1] - spec_before[1]
@@ -352,38 +344,16 @@ def run_experiment(exp, prompts, gpu_mon):
             acc_len if acc_len is not None else float("nan"),
         )
 
-        # round_results.append({
-        #     'round': rnd+1,
-        #     'TPOT_ms': tpot,
-        #     'Output_TPS': out_tps,
-        #     'Acceptance_Rate_percent': acc_rate,
-        #     'Acceptance_Length': acc_len,
-        #     'GPU_Memory_GB': gpu_mem,
-        # })
         round_results.append({
             "round": rnd + 1,
-
-            # 严格 TPOT；时间戳不可用时为 None
             "TPOT_ms": tpot,
             "TPOT_source": tpot_source,
-
-            # elapsed / total_tok，单独保存
             "Batch_Avg_Token_Latency_ms": batch_avg_token_latency,
-
             "Output_TPS": out_tps,
             "Acceptance_Rate_percent": acc_rate,
             "Acceptance_Length": acc_len,
             "GPU_Memory_GB": gpu_mem,
         })
-        #logger.info(f"Round {rnd+1}: TPOT={tpot:.1f}ms, TPS={out_tps:.1f}, AccRate={acc_rate:.1f}%, AccLen={acc_len:.2f}, Mem={gpu_mem:.2f}GB")
-        # logger.info(
-        #     f"Round {rnd+1}: "
-        #     f"TPOT={fmt_metric(tpot, 1)}ms, "
-        #     f"TPS={fmt_metric(out_tps, 1)}, "
-        #     f"AccRate={fmt_metric(acc_rate, 1)}%, "
-        #     f"AccLen={fmt_metric(acc_len, 2)}, "
-        #     f"Mem={fmt_metric(gpu_mem, 2)}GB"
-        # )
         logger.info(
             f"Round {rnd + 1}: "
             f"TPOT={fmt_metric(tpot, 1)}ms, "
@@ -391,13 +361,12 @@ def run_experiment(exp, prompts, gpu_mon):
             f"TPS={fmt_metric(out_tps, 1)}, "
             f"AccRate={fmt_metric(acc_rate, 1)}%, "
             f"AccLen={fmt_metric(acc_len, 2)}, "
-            f"Mem={fmt_metric(gpu_mem, 2)}GB"
+            f"Mem={fmt_metric(gpu_mem, 2)}GB "
+            f"(peak={fmt_metric(peak_gpu_mem, 2)}GB)"
         )
 
     # Averages
-    # Averages
     avg = {}
-
     metric_keys = [
         "TPOT_ms",
         "Batch_Avg_Token_Latency_ms",
@@ -406,19 +375,13 @@ def run_experiment(exp, prompts, gpu_mon):
         "Acceptance_Length",
         "GPU_Memory_GB",
     ]
-
     for key in metric_keys:
         vals = [
             r.get(key)
             for r in round_results
             if r.get(key) is not None
         ]
-
         avg[key] = sum(vals) / len(vals) if vals else None
-    # avg = {}
-    # for key in ['TPOT_ms', 'Output_TPS', 'Acceptance_Rate_percent', 'Acceptance_Length', 'GPU_Memory_GB']:
-    #     vals = [r[key] for r in round_results if r[key] is not None]
-    #     avg[key] = sum(vals)/len(vals) if vals else None
 
     # Cleanup
     del llm
