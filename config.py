@@ -6,17 +6,17 @@
 
 # 1. Local Model Paths
 MODEL_PATHS = {
-    "target": "/workspace/models/Qwen3-8B",
-    "draft_06b": "/workspace/models/Qwen3-0.6B",
-    "draft_17b": "/workspace/models/Qwen3-1.7B",
-    "eagle3": "/workspace/models/Qwen3-8B-speculator.eagle3",
+    "target": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B",
+    "draft_06b": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-0.6B",
+    "draft_17b": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-1.7B",
+    "eagle3": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B-speculator.eagle3",
 }
 
 # 2. vLLM Configuration
 VLLM_CONFIG = {
     "dtype": "bfloat16",
     "tensor_parallel_size": 1,
-    "gpu_memory_utilization": 0.90,
+    "gpu_memory_utilization": 0.50,
     "max_model_len": 4096,
     "max_num_seqs": 4,
     "trust_remote_code": True,
@@ -45,8 +45,8 @@ SPECULATIVE_CONFIGS = {
 }
 
 # 4. Dataset Configuration
-DATASET_PATH = "./Alpaca.parquet"
-MAX_SAMPLES = 500
+DATASET_PATH = "/home/xa00430/modeltest/data/Alpaca.parquet"
+MAX_SAMPLES = 100
 RANDOM_SEED = 42
 
 # 5. Generation Configuration
