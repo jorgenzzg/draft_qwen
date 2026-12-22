@@ -78,74 +78,55 @@ EXPERIMENTS = [
         'config': None,
     },
 
-    # ---- Classic: Qwen3-0.6B, k=5 (原始) ----
+    # ---- Classic: Qwen3-0.6B ----
     {
         'name': 'Classic_06B_k5',
         'method': 'classic',
-        'config': {
-            'model': MODEL_PATHS['draft_06b'],
-            'num_speculative_tokens': 5,
-        },
+        'config': {'model': MODEL_PATHS['draft_06b'], 'num_speculative_tokens': 5},
+    },
+    {
+        'name': 'Classic_06B_k3',
+        'method': 'classic',
+        'config': {'model': MODEL_PATHS['draft_06b'], 'num_speculative_tokens': 3},
+    },
+    {
+        'name': 'Classic_06B_k7',
+        'method': 'classic',
+        'config': {'model': MODEL_PATHS['draft_06b'], 'num_speculative_tokens': 7},
     },
 
-    # ---- Classic: Qwen3-1.7B, k=5 (原始，负加速) ----
+    # ---- Classic: Qwen3-1.7B ----
     {
         'name': 'Classic_17B_k5',
         'method': 'classic',
-        'config': {
-            'model': MODEL_PATHS['draft_17b'],
-            'num_speculative_tokens': 5,
-        },
+        'config': {'model': MODEL_PATHS['draft_17b'], 'num_speculative_tokens': 5},
     },
-
-    # ---- Classic: Qwen3-1.7B, k=3 (新增) ----
     {
         'name': 'Classic_17B_k3',
         'method': 'classic',
-        'config': {
-            'model': MODEL_PATHS['draft_17b'],
-            'num_speculative_tokens': 3,
-        },
+        'config': {'model': MODEL_PATHS['draft_17b'], 'num_speculative_tokens': 3},
     },
-
-    # ---- Classic: Qwen3-1.7B, k=7 (新增) ----
     {
         'name': 'Classic_17B_k7',
         'method': 'classic',
-        'config': {
-            'model': MODEL_PATHS['draft_17b'],
-            'num_speculative_tokens': 7,
-        },
+        'config': {'model': MODEL_PATHS['draft_17b'], 'num_speculative_tokens': 7},
     },
 
-    # ---- EAGLE3, step=3 (原始) ----
+    # ---- EAGLE3 ----
     {
         'name': 'EAGLE3_step3',
         'method': 'eagle3',
-        'config': {
-            'model': MODEL_PATHS['eagle3'],
-            'num_speculative_tokens': 3,
-        },
+        'config': {'model': MODEL_PATHS['eagle3'], 'num_speculative_tokens': 3},
     },
-
-    # ---- EAGLE3, step=2 (新增) ----
     {
         'name': 'EAGLE3_step2',
         'method': 'eagle3',
-        'config': {
-            'model': MODEL_PATHS['eagle3'],
-            'num_speculative_tokens': 2,
-        },
+        'config': {'model': MODEL_PATHS['eagle3'], 'num_speculative_tokens': 2},
     },
-
-    # ---- EAGLE3, step=4 (新增) ----
     {
         'name': 'EAGLE3_step4',
         'method': 'eagle3',
-        'config': {
-            'model': MODEL_PATHS['eagle3'],
-            'num_speculative_tokens': 4,
-        },
+        'config': {'model': MODEL_PATHS['eagle3'], 'num_speculative_tokens': 4},
     },
 ]
 
