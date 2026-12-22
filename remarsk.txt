@@ -1,0 +1,54 @@
+D. 多 Token 生成与推理加速
+核心目标：减少生成相同数量 Token 所需的主模型执行次数，降低 DDR 带宽消耗和推理延迟。
+传统 Transformer 采用逐 Token 自回归生成，每生成一个 Token 都需要执行一次 Decode。该方向通过预测多个 Token、推测验证或并行去噪，减少串行执行次数。
+建议分为以下四个特色方向：
+
+D1. MTP（Multi-Token Prediction，多 Token 预测）
+技术介绍：
+传统 LLM 每个位置只预测下一个 Token，MTP 则让模型同时或顺序预测未来多个 Token。
+通过增加未来 Token 的预测模块，让模型具备多 Token 预测能力，并可以将预测模块用于推测解码。
+核心技术：Multi-head Prediction、Sequential MTP、Future Token Prediction。
+DDR 优化：减少主模型执行次数，降低 Weight Read。
+重点研究：预测准确率、额外预测模块开销、多 Token 验证机制。
+代表论文：
+Better & Faster Large Language Models via Multi-token Prediction （2024）：研究多 Token 预测训练目标。
+DeepSeek-V3 Technical Report （2024）：介绍 DeepSeek-V3 的 MTP 架构及训练、推理应用。
+
+D2. Speculative Decoding（推测解码）
+技术介绍：
+通过 Draft Model 先快速预测多个 Token，再由 Target Model 一次性验证多个候选 Token，减少主模型逐 Token 执行的次数。
+核心技术：Draft + Verify、Multi-token Verification、Tree-based Verification。
+特色分支：Medusa、EAGLE、Hydra、Lookahead Decoding。
+DDR 优化：减少主模型重复读取权重的次数。
+重点研究：Draft 准确率、Token 接受率、验证开销、候选树并行计算。
+
+代表论文：
+Fast Inference from Transformers via Speculative Decoding （2023）：提出经典 Draft + Verify 推测解码框架。
+Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads （2024）：使用多个预测 Head 和候选树进行推测解码。
+EAGLE: Speculative Sampling Requires Rethinking Feature Uncertainty （2024）：基于模型内部特征进行预测。
+Hydra: Sequentially-Dependent Draft Heads for Medusa Decoding （2024）：改进多个 Draft Head 之间的依赖关系。
+
+D3. Diffusion LLM（扩散语言模型）
+技术介绍：
+区别于传统 AR 逐 Token 生成，Diffusion LLM 通过多轮去噪（Denoising）逐步恢复 Token，可以在同一轮中并行预测多个 Mask 位置。
+核心技术：Discrete Diffusion、Masked Diffusion、Iterative Denoising。
+特色分支：Parallel Denoising、Confidence-based Unmasking、Adaptive Denoising。
+DDR 优化：减少串行生成轮数，降低权重重复读取的潜力。
+重点研究：去噪轮数、并行 Token 数、模型质量、每轮计算和数据搬运开销。
+代表论文：
+Structured Denoising Diffusion Models in Discrete State-Spaces （2021）：D3PM，离散扩散模型基础。
+DiffusionBERT: Improving Generative Masked Language Models with Diffusion Models （2022）：将扩散机制引入 Masked Language Model。
+Large Language Diffusion Models (LLaDA) （2025）：从头训练大规模 Diffusion LLM。
+Dream: Discrete Diffusion Modeling for Large Language Models （2025）：研究离散扩散语言模型。
+
+D4. Block Diffusion（块级扩散）
+技术介绍：
+将 AR 与 Diffusion 结合，采用 Block 间自回归、Block 内并行去噪的方式生成 Token。
+相比纯 AR，可以减少串行 Decode 次数；相比纯 Diffusion，可以保留 Block 之间的顺序依赖。
+核心技术：Block-level AR、Intra-block Diffusion、Parallel Block Generation。
+特色分支：Block Size Optimization、KV Cache Reuse、Adaptive Denoising。
+DDR 优化：减少生成轮数，提高 Block 级数据复用。
+重点研究：Block Size、去噪轮数、KV Cache 管理、SRAM Buffer。
+代表论文：
+1. Block Diffusion: Interpolating Between Autoregressive and Diffusion Language Models （2025）：研究 AR 与 Diffusion 结合的块级生成架构。
+
