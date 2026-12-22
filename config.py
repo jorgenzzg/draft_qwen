@@ -1,63 +1,69 @@
 # ============================================================
 # config.py  (vLLM 0.27.1, Qwen3-8B speculative decoding)
+# 实验二：在实验一基础上只增加步长消融组，其他参数完全不变
 # ============================================================
 
 import os
 
 # ============================================================
-# Paths
+# 1. Local Model Paths (与实验一完全一致)
 # ============================================================
 MODEL_PATHS = {
-    'target': '/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B',
-    'draft_06b': 'Qwen/Qwen3-0.6B',          # 本地路径按需改
-    'draft_17b': 'Qwen/Qwen3-1.7B',          # 本地路径按需改
-    'eagle3': '/workspace/models/Qwen3-8B-speculator.eagle3',
+    "target": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B",
+    "draft_06b": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-0.6B",
+    "draft_17b": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-1.7B",
+    "eagle3": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B-speculator.eagle3",
 }
 
-DATASET_PATH = './Alpaca.parquet'
+# ============================================================
+# 2. vLLM Configuration (与实验一完全一致)
+# ============================================================
+VLLM_CONFIG = {
+    "dtype": "bfloat16",
+    "tensor_parallel_size": 1,
+    "gpu_memory_utilization": 0.50,   # ← 实验一的值，不要改
+    "max_model_len": 4096,            # ← 加回
+    "max_num_seqs": 4,                # ← 加回
+    "trust_remote_code": True,        # ← 加回
+    "seed": 42,                       # ← 加回
+    "enforce_eager": False,
+    "disable_log_stats": False,
+}
 
 # ============================================================
-# Experiment parameters
+# 3. Dataset Configuration (与实验一完全一致)
 # ============================================================
-MAX_SAMPLES = 100        # 之前跑通的数量，改回 500 需确认显存
+DATASET_PATH = "/home/xa00430/modeltest/data/Alpaca.parquet"  # ← 实验一的路径
+MAX_SAMPLES = 100
 RANDOM_SEED = 42
-MAX_NEW_TOKENS = 128     # 按实际需要调整
-TEMPERATURE = 0.0        # 投机解码通常用 greedy
+
+# ============================================================
+# 4. Generation Configuration (与实验一完全一致)
+# ============================================================
+MAX_NEW_TOKENS = 256    # ← 实验一的值！不要改成 128
+TEMPERATURE = 0.0
 IGNORE_EOS = False
+
+# ============================================================
+# 5. Benchmark Configuration (与实验一完全一致)
+# ============================================================
 WARMUP_ROUNDS = 1
 TEST_ROUNDS = 3
+RESULT_DIR = "./results"
+LOG_DIR = "./logs"
 
 # ============================================================
-# vLLM base config
-# ============================================================
-# gpu_memory_utilization 之前 0.9 会 OOM，降到 0.7 保险
-# 如果跑 EAGLE3 step=4 还 OOM，可以降到 0.65 或开 enforce_eager=True
-VLLM_CONFIG = {
-    'tensor_parallel_size': 1,
-    'gpu_memory_utilization': 0.70,
-    'disable_log_stats': False,
-    'enforce_eager': False,   # 显存紧张时改为 True
-    'dtype': 'bfloat16',
-}
-
-# ============================================================
-# GPU monitor
+# 6. GPU Monitoring (与实验一完全一致)
 # ============================================================
 GPU_DEVICE_INDEX = 0
 ENABLE_GPU_MONITOR = True
 
 # ============================================================
-# Logging / output dirs
-# ============================================================
-LOG_DIR = 'logs'
-RESULT_DIR = 'results'
-
-# ============================================================
-# Metrics for summary
+# 7. Metrics for summary (保留实验二的扩展字段)
 # ============================================================
 METRIC_FIELDS = [
     'TPOT_ms',
-    'Batch_Avg_Token_Latency_ms',
+    'Batch_Avg_Token_Latency_ms',  # 实验二新增，不影响
     'Output_TPS',
     'Acceptance_Rate_percent',
     'Acceptance_Length',
@@ -66,68 +72,35 @@ METRIC_FIELDS = [
 ]
 
 # ============================================================
-# Experiments
+# 8. Experiments
+# 实验一原有4组 + 步长消融6组 = 10组
 # ============================================================
-# 原有四组（保留，方便对比）
-# + 新增四组消融实验
 EXPERIMENTS = [
-    # ---- Baseline ----
-    {
-        'name': 'Baseline',
-        'method': 'baseline',
-        'config': None,
-    },
+    # ---- 原有四组（与实验一完全一致）----
+    {"name": "Baseline", "method": "baseline", "config": None},
+    {"name": "Classic_06B_k5", "method": "classic",
+     "config": {"model": MODEL_PATHS["draft_06b"], "num_speculative_tokens": 5}},
+    {"name": "Classic_17B_k5", "method": "classic",
+     "config": {"model": MODEL_PATHS["draft_17b"], "num_speculative_tokens": 5}},
+    {"name": "EAGLE3_step3", "method": "eagle3",
+     "config": {"model": MODEL_PATHS["eagle3"], "num_speculative_tokens": 3}},
 
-    # ---- Classic: Qwen3-0.6B ----
-    {
-        'name': 'Classic_06B_k5',
-        'method': 'classic',
-        'config': {'model': MODEL_PATHS['draft_06b'], 'num_speculative_tokens': 5},
-    },
-    {
-        'name': 'Classic_06B_k3',
-        'method': 'classic',
-        'config': {'model': MODEL_PATHS['draft_06b'], 'num_speculative_tokens': 3},
-    },
-    {
-        'name': 'Classic_06B_k7',
-        'method': 'classic',
-        'config': {'model': MODEL_PATHS['draft_06b'], 'num_speculative_tokens': 7},
-    },
-
-    # ---- Classic: Qwen3-1.7B ----
-    {
-        'name': 'Classic_17B_k5',
-        'method': 'classic',
-        'config': {'model': MODEL_PATHS['draft_17b'], 'num_speculative_tokens': 5},
-    },
-    {
-        'name': 'Classic_17B_k3',
-        'method': 'classic',
-        'config': {'model': MODEL_PATHS['draft_17b'], 'num_speculative_tokens': 3},
-    },
-    {
-        'name': 'Classic_17B_k7',
-        'method': 'classic',
-        'config': {'model': MODEL_PATHS['draft_17b'], 'num_speculative_tokens': 7},
-    },
-
-    # ---- EAGLE3 ----
-    {
-        'name': 'EAGLE3_step3',
-        'method': 'eagle3',
-        'config': {'model': MODEL_PATHS['eagle3'], 'num_speculative_tokens': 3},
-    },
-    {
-        'name': 'EAGLE3_step2',
-        'method': 'eagle3',
-        'config': {'model': MODEL_PATHS['eagle3'], 'num_speculative_tokens': 2},
-    },
-    {
-        'name': 'EAGLE3_step4',
-        'method': 'eagle3',
-        'config': {'model': MODEL_PATHS['eagle3'], 'num_speculative_tokens': 4},
-    },
+    # ---- 新增步长消融组 ----
+    # 0.6B: k=3, k=7
+    {"name": "Classic_06B_k3", "method": "classic",
+     "config": {"model": MODEL_PATHS["draft_06b"], "num_speculative_tokens": 3}},
+    {"name": "Classic_06B_k7", "method": "classic",
+     "config": {"model": MODEL_PATHS["draft_06b"], "num_speculative_tokens": 7}},
+    # 1.7B: k=3, k=7
+    {"name": "Classic_17B_k3", "method": "classic",
+     "config": {"model": MODEL_PATHS["draft_17b"], "num_speculative_tokens": 3}},
+    {"name": "Classic_17B_k7", "method": "classic",
+     "config": {"model": MODEL_PATHS["draft_17b"], "num_speculative_tokens": 7}},
+    # EAGLE3: step=2, step=4
+    {"name": "EAGLE3_step2", "method": "eagle3",
+     "config": {"model": MODEL_PATHS["eagle3"], "num_speculative_tokens": 2}},
+    {"name": "EAGLE3_step4", "method": "eagle3",
+     "config": {"model": MODEL_PATHS["eagle3"], "num_speculative_tokens": 4}},
 ]
 
 
