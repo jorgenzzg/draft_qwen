@@ -21,7 +21,6 @@ D2. Speculative Decoding（推测解码）
 特色分支：Medusa、EAGLE、Hydra、Lookahead Decoding。
 DDR 优化：减少主模型重复读取权重的次数。
 重点研究：Draft 准确率、Token 接受率、验证开销、候选树并行计算。
-
 代表论文：
 Fast Inference from Transformers via Speculative Decoding （2023）：提出经典 Draft + Verify 推测解码框架。
 Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads （2024）：使用多个预测 Head 和候选树进行推测解码。
