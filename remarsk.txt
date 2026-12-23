@@ -51,9 +51,9 @@ DDR 优化：减少生成轮数，提高 Block 级数据复用。
 代表论文：
 1. Block Diffusion: Interpolating Between Autoregressive and Diffusion Language Models （2025）：研究 AR 与 Diffusion 结合的块级生成架构。
 
+https://docs.vllm.com.cn/projects/ascend/en/latest/user_guide/feature_guide/speculative_decoding.html
 
-
-投机解码的实验12：
+投机解码方向的实验12：
 实验一固定步长横向对比了Baseline、Classic_06B_k5、Classic_17B_k5和EAGLE3_step3四组基准性能，实验二在此基础上扩展为10组，对Classic（0.6B/1.7B草稿）和EAGLE3方法进行步长消融（k/step=2/3/4/5/7）。结果表明接受率随步长增大单调下降，Classic方法最优步长均为k=3（0.6B加速比1.30，1.7B加速比1.15），EAGLE3最优步长为step=3（加速比1.99），且实验二内部消融结论独立可信（但与实验一因配置差异绝对值不可直接对比）。
 
 组名	方法	草稿模型	步长	说明
@@ -69,3 +69,11 @@ Classic_17B_k3​	Classic	Qwen3-1.7B	k=3	1.7B 小步长
 Classic_17B_k7​	Classic	Qwen3-1.7B	k=7	1.7B 大步长
 EAGLE3_step2​	EAGLE3	Qwen3-8B-speculator	step=2	EAGLE3 小步长
 EAGLE3_step4​	EAGLE3	Qwen3-8B-speculator	step=4	EAGLE3 大步长
+
+多token预测方向的实验3：
+分为一原生MTP路线，路线	核心机制	特点
+原生MTP（vLLM支持）	训练时即预测未来多个token，主模型内部多头/多深度预测，推理时一次前向输出多个候选	与主模型联合训练，分布对齐好；需模型原生支持MTP结构
+Medusa-1（外挂多头）	在冻结的主模型最后一层特征上，外挂多个独立预测头，每个头预测未来第k个token	无需重新训练主模型，只微调轻量头；即插即用，但特征来自冻结模型即vllm支持的MTP，二外挂式多头路线Medusa-1
+
+
+
