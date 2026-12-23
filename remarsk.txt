@@ -1,4 +1,4 @@
-D. 多 Token 生成与推理加速
+D. 多 Token 生成与推理加速分类研究调研
 核心目标：减少生成相同数量 Token 所需的主模型执行次数，降低 DDR 带宽消耗和推理延迟。
 传统 Transformer 采用逐 Token 自回归生成，每生成一个 Token 都需要执行一次 Decode。该方向通过预测多个 Token、推测验证或并行去噪，减少串行执行次数。
 建议分为以下四个特色方向：
@@ -50,6 +50,34 @@ DDR 优化：减少生成轮数，提高 Block 级数据复用。
 重点研究：Block Size、去噪轮数、KV Cache 管理、SRAM Buffer。
 代表论文：
 1. Block Diffusion: Interpolating Between Autoregressive and Diffusion Language Models （2025）：研究 AR 与 Diffusion 结合的块级生成架构。
+
+vllm的推测解码指南：
+方法	描述
+ngram	匹配提示中的 n-gram
+suffix	基于后缀的模式匹配（需要 Arctic Inference）
+medusa	嵌入在目标模型中的 Medusa 头
+eagle	基于 EAGLE 的草稿模型
+eagle3	基于 EAGLE-3 的草稿模型
+mtp	具有共享嵌入头的多 token 预测
+dflash	基于块扩散的并行草稿模型
+dspark	具有序列马尔可夫 logits 偏差头的半自回归块草稿
+draft_model	通用外部草稿 LLM
+extract_hidden_states	提取隐藏状态用于 EAGLE 训练
+
+方法	描述	归属分类	判定理由
+ngram​	匹配提示中的 n-gram	D2​	启发式草稿，无需训练，典型的推测解码草稿来源（类似 Lookahead Decoding）
+suffix​	基于后缀的模式匹配（需要 Arctic Inference）	D2​	同上，模式匹配类草稿，属于推测解码
+medusa​	嵌入在目标模型中的 Medusa 头	D2​	Medusa 是推测解码的特色分支（多头草稿 + 树验证）
+eagle​	基于 EAGLE 的草稿模型	D2​	EAGLE 是推测解码的特色分支（特征级草稿）
+eagle3​	基于 EAGLE-3 的草稿模型	D2​	EAGLE-3 是 EAGLE 的升级版，仍属推测解码
+mtp​	具有共享嵌入头的多 token 预测	D1（技术本质）
+也可用于 D2​	多 Token 预测是训练目标/模型结构（D1 核心），但训完的 MTP 模块常作为草稿器用于推测解码（D2 用法）
+dflash​	基于块扩散的并行草稿模型	D4（技术本质）
+工程上归 D2​	块扩散（Block Diffusion）是 D4 的核心技术；但作为"草稿模型"交给目标模型验证时，扮演 D2 的 proposer 角色
+dspark​	具有序列马尔可夫 logits 偏差头的半自回归块草稿	D4（技术本质）
+工程上归 D2​	同上，"半自回归块草稿"属于块级扩散/并行草稿，本质是 D4，但用于推测解码流程时归 D2
+draft_model​	通用外部草稿 LLM	D2​	经典推测解码（独立 draft model + verify）
+extract_hidden_states​	提取隐藏状态用于 EAGLE 训练	D2 辅助​	不是独立的推理加速方法，是训练 EAGLE 草稿模型的预处理步骤，服务于 D2
 
 https://docs.vllm.com.cn/projects/ascend/en/latest/user_guide/feature_guide/speculative_decoding.html
 
