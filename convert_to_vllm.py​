@@ -1,108 +1,361 @@
+
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
 """
-convert_to_vllm.py
-将 train_medusa_qwen3_8b_v2.py 训练得到的 medusa_heads_best.pt 转换为 vLLM 格式。
+Convert Qwen3 Medusa-1 Linear Heads to vLLM 0.27.1 format.
 
-用法：
-    # 先安装依赖（如果没装）
-    pip install safetensors
+Supported training weights:
+    heads.0.weight
+    heads.1.weight
 
-    # 转换 h=3
-    python convert_to_vllm.py --checkpoint_dir ./medusa_qwen3_8b_h3 --output_dir ./vllm_medusa_h3
+or:
+    heads.0.fc.weight
+    heads.1.fc.weight
 
-    # 转换 h=5
-    python convert_to_vllm.py --checkpoint_dir ./medusa_qwen3_8b_h5 --output_dir ./vllm_medusa_h5
+Output:
+    lm_heads.0.weight
+    lm_heads.1.weight
+
+Important:
+    num_hidden_layers = 0
+
+This makes vLLM ResidualBlock an identity operation,
+which is mathematically equivalent to independent Linear Heads.
 """
 
 import os
+import re
 import json
 import argparse
 import torch
+
 from safetensors.torch import save_file
 
 
-def convert_state_dict(state_dict, head_type):
+def load_checkpoint(path):
+    """Load PyTorch checkpoint safely."""
+
+    try:
+        obj = torch.load(
+            path,
+            map_location="cpu",
+            weights_only=True,
+        )
+    except TypeError:
+        obj = torch.load(path, map_location="cpu")
+
+    # Support nested checkpoint formats.
+    if isinstance(obj, dict):
+        for key in ("state_dict", "model_state_dict", "model"):
+            if key in obj and isinstance(obj[key], dict):
+                obj = obj[key]
+                break
+
+    if not isinstance(obj, dict):
+        raise TypeError("Checkpoint must contain a state_dict.")
+
+    return obj
+
+
+def get_head_weight_key(key):
     """
-    将训练脚本保存的 state_dict 键名映射为 vLLM 期望的键名。
-    训练脚本键名格式：heads.{i}.fc.weight  (linear) 或 heads.{i}.net.{j}.weight  (mlp)
-    vLLM 期望格式：blocks.{i}.layers.{j}.weight
+    Recognize supported Linear Head formats.
     """
+
+    patterns = [
+        r"^heads\.(\d+)\.weight$",
+        r"^heads\.(\d+)\.fc\.weight$",
+    ]
+
+    for pattern in patterns:
+        match = re.match(pattern, key)
+        if match:
+            return int(match.group(1))
+
+    return None
+
+
+def convert_state_dict(
+    state_dict,
+    num_heads,
+    hidden_size,
+    vocab_size,
+):
+    """
+    Convert independent Linear Heads to vLLM LM Heads.
+
+    vLLM Medusa:
+        blocks.i -> identity (zero layers)
+        lm_heads.i -> independent vocabulary projection
+    """
+
     new_state_dict = {}
+    found_heads = set()
+
     for key, value in state_dict.items():
-        if key.startswith("heads."):
-            parts = key.split(".")
-            head_id = parts[1]
-            if head_type == "linear":
-                # heads.{i}.fc.weight -> blocks.{i}.layers.0.weight
-                new_key = f"blocks.{head_id}.layers.0.weight"
-            elif head_type == "mlp":
-                # heads.{i}.net.0.weight -> blocks.{i}.layers.0.weight
-                # heads.{i}.net.2.weight -> blocks.{i}.layers.1.weight  (跳过激活层)
-                layer_idx = int(parts[3])
-                # 只映射线性层（0和2），忽略GELU（无参数）
-                new_layer_idx = 0 if layer_idx == 0 else 1
-                new_key = f"blocks.{head_id}.layers.{new_layer_idx}.weight"
-            else:
-                raise ValueError(f"Unsupported head_type: {head_type}")
-            new_state_dict[new_key] = value
+
+        if not torch.is_tensor(value):
+            continue
+
+        head_id = get_head_weight_key(key)
+
+        if head_id is not None:
+
+            if head_id >= num_heads:
+                raise ValueError(
+                    f"Unexpected head index: {head_id}"
+                )
+
+            expected_shape = (vocab_size, hidden_size)
+
+            if tuple(value.shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for {key}: "
+                    f"actual={tuple(value.shape)}, "
+                    f"expected={expected_shape}"
+                )
+
+            new_key = f"lm_heads.{head_id}.weight"
+
+            if new_key in new_state_dict:
+                raise ValueError(
+                    f"Duplicate weight: {new_key}"
+                )
+
+            new_state_dict[new_key] = (
+                value.detach().contiguous().cpu()
+            )
+
+            found_heads.add(head_id)
+
+        elif key.startswith("heads."):
+
+            # Reject bias and MLP parameters.
+            raise ValueError(
+                f"Unsupported Head parameter: {key}. "
+                "This converter only supports independent "
+                "bias-free Linear Heads."
+            )
+
         else:
-            # 非 heads 参数原样保留（如果有）
-            new_state_dict[key] = value
+            raise ValueError(
+                f"Unexpected checkpoint parameter: {key}"
+            )
+
+    expected_heads = set(range(num_heads))
+
+    if found_heads != expected_heads:
+        raise ValueError(
+            f"Head mismatch: found={sorted(found_heads)}, "
+            f"expected={sorted(expected_heads)}"
+        )
+
+    print("Weight conversion successful.")
+
+    for key, value in new_state_dict.items():
+        print(f"  {key}: {tuple(value.shape)}")
+
     return new_state_dict
 
 
+def verify_base_model(base_model, hidden_size, vocab_size):
+
+    if not base_model:
+        return
+
+    config_path = os.path.join(
+        base_model,
+        "config.json"
+    )
+
+    if not os.path.isfile(config_path):
+        raise FileNotFoundError(config_path)
+
+    with open(config_path, "r", encoding="utf-8") as f:
+        base_config = json.load(f)
+
+    base_hidden = base_config.get("hidden_size")
+    base_vocab = base_config.get("vocab_size")
+
+    if base_hidden != hidden_size:
+        raise ValueError(
+            f"Backbone hidden_size mismatch: "
+            f"{base_hidden} != {hidden_size}"
+        )
+
+    if base_vocab != vocab_size:
+        raise ValueError(
+            f"Backbone vocab_size mismatch: "
+            f"{base_vocab} != {vocab_size}"
+        )
+
+    print("Backbone configuration verified.")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Convert Medusa heads to vLLM format")
-    parser.add_argument("--checkpoint_dir", type=str, required=True,
-                        help="训练输出目录，内含 medusa_heads_best.pt 和 medusa_config.json")
-    parser.add_argument("--output_dir", type=str, required=True,
-                        help="vLLM 格式输出目录")
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--checkpoint_dir",
+        required=True,
+    )
+
+    parser.add_argument(
+        "--output_dir",
+        required=True,
+    )
+
+    parser.add_argument(
+        "--base_model",
+        default=None,
+        help="Optional Qwen3 backbone path for config verification.",
+    )
+
     args = parser.parse_args()
 
-    # ---- 读取训练配置 ----
-    config_path = os.path.join(args.checkpoint_dir, "medusa_config.json")
-    if not os.path.exists(config_path):
-        raise FileNotFoundError(f"找不到 {config_path}，请确认训练已生成 medusa_config.json")
-    with open(config_path, "r") as f:
-        config = json.load(f)
-
-    num_heads = config["num_heads"]
-    head_type = config["head_type"]
-    hidden_size = config["hidden_size"]
-    vocab_size = config["vocab_size"]
-    print(f"配置信息: num_heads={num_heads}, head_type={head_type}, hidden_size={hidden_size}, vocab_size={vocab_size}")
-
-    # ---- 加载权重 ----
-    ckpt_path = os.path.join(args.checkpoint_dir, "medusa_heads_best.pt")
-    if not os.path.exists(ckpt_path):
-        raise FileNotFoundError(f"找不到 {ckpt_path}")
-    state_dict = torch.load(ckpt_path, map_location="cpu")
-    print(f"原始键名示例: {list(state_dict.keys())[:3]}")
-
-    # ---- 键名映射 ----
-    new_state_dict = convert_state_dict(state_dict, head_type)
-    print(f"映射后键名示例: {list(new_state_dict.keys())[:3]}")
-
-    # ---- 保存为 safetensors ----
     os.makedirs(args.output_dir, exist_ok=True)
-    safetensors_path = os.path.join(args.output_dir, "model.safetensors")
-    save_file(new_state_dict, safetensors_path)
-    print(f"✅ 已保存权重到 {safetensors_path}")
 
-    # ---- 保存 vLLM 所需的 config.json ----
+    # -------------------------------------------------
+    # 1. Load training configuration
+    # -------------------------------------------------
+
+    config_path = os.path.join(
+        args.checkpoint_dir,
+        "medusa_config.json"
+    )
+
+    with open(config_path, "r", encoding="utf-8") as f:
+        train_config = json.load(f)
+
+    num_heads = int(train_config["num_heads"])
+    hidden_size = int(train_config["hidden_size"])
+    vocab_size = int(train_config["vocab_size"])
+
+    head_type = train_config.get("head_type", "linear")
+
+    if head_type != "linear":
+        raise ValueError(
+            f"Unsupported head_type={head_type}. "
+            "Only linear is supported."
+        )
+
+    base_model = (
+        args.base_model
+        or train_config.get("base_model")
+        or train_config.get("base_model_name_or_path")
+    )
+
+    print("\nTraining configuration:")
+    print(f"  num_heads: {num_heads}")
+    print(f"  hidden_size: {hidden_size}")
+    print(f"  vocab_size: {vocab_size}")
+    print(f"  head_type: {head_type}")
+
+    # -------------------------------------------------
+    # 2. Verify Qwen3 Backbone
+    # -------------------------------------------------
+
+    verify_base_model(
+        base_model,
+        hidden_size,
+        vocab_size,
+    )
+
+    # -------------------------------------------------
+    # 3. Load checkpoint
+    # -------------------------------------------------
+
+    ckpt_path = os.path.join(
+        args.checkpoint_dir,
+        "medusa_heads_best.pt"
+    )
+
+    if not os.path.isfile(ckpt_path):
+        raise FileNotFoundError(ckpt_path)
+
+    state_dict = load_checkpoint(ckpt_path)
+
+    print("\nOriginal checkpoint keys:")
+    for key in list(state_dict.keys())[:10]:
+        print(" ", key)
+
+    # -------------------------------------------------
+    # 4. Convert weights
+    # -------------------------------------------------
+
+    new_state_dict = convert_state_dict(
+        state_dict,
+        num_heads,
+        hidden_size,
+        vocab_size,
+    )
+
+    # -------------------------------------------------
+    # 5. Save safetensors
+    # -------------------------------------------------
+
+    output_weights = os.path.join(
+        args.output_dir,
+        "model.safetensors"
+    )
+
+    save_file(
+        new_state_dict,
+        output_weights,
+    )
+
+    print(f"\nSaved: {output_weights}")
+
+    # -------------------------------------------------
+    # 6. Generate vLLM 0.27.1 Medusa config
+    # -------------------------------------------------
+
     vllm_config = {
-        "medusa_num_heads": num_heads,
-        "medusa_num_layers": 1 if head_type == "linear" else 2,
-        "vocab_size": vocab_size,
-        "hidden_size": hidden_size,
+        "model_type": "medusa",
         "architectures": ["MedusaModel"],
+
+        "hidden_size": hidden_size,
+        "vocab_size": vocab_size,
+
+        "num_heads": num_heads,
+
+        # Critical:
+        # Identity ResidualBlock for pure Linear Heads.
+        "num_hidden_layers": 0,
+
+        "max_paths": 64,
+        "topk": 10,
+        "truncated_vocab_size": vocab_size,
     }
-    config_out_path = os.path.join(args.output_dir, "config.json")
-    with open(config_out_path, "w") as f:
-        json.dump(vllm_config, f, indent=2)
-    print(f"✅ 已保存配置到 {config_out_path}")
-    print("\n🎉 转换完成！现在可以用 vLLM 加载：")
-    print(f"   --speculative-model {args.output_dir}")
+
+    if base_model:
+        vllm_config["base_model_name_or_path"] = base_model
+
+    output_config = os.path.join(
+        args.output_dir,
+        "config.json"
+    )
+
+    with open(
+        output_config,
+        "w",
+        encoding="utf-8",
+    ) as f:
+        json.dump(
+            vllm_config,
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    print(f"Saved: {output_config}")
+
+    print("\nConversion completed successfully.")
+    print(f"Number of Heads: {num_heads}")
+    print(f"ResidualBlock layers: 0")
+    print(f"Output directory: {args.output_dir}")
 
 
 if __name__ == "__main__":
@@ -113,22 +366,33 @@ if __name__ == "__main__":
 
 
 
+
 # 2. 转换 h=3
 python convert_to_vllm.py \
     --checkpoint_dir ./medusa_qwen3_8b_h3 \
-    --output_dir ./vllm_medusa_h3
+    --output_dir ./vllm_medusa_h3 \
+    --base_model /dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B
 
 # 3. 转换 h=5
 python convert_to_vllm.py \
     --checkpoint_dir ./medusa_qwen3_8b_h5 \
-    --output_dir ./vllm_medusa_h5
+    --output_dir ./vllm_medusa_h5 \
+    --base_model /dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B
 
-python -m vllm.entrypoints.openai.api_server \
-    --model /dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B \
-    --speculative-model ./vllm_medusa_h3 \
-    --num-speculative-heads 3 \
+vllm serve /dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B \
+    --speculative-config '{
+        "method": "medusa",
+        "model": "./vllm_medusa_h3",
+        "num_speculative_tokens": 3
+    }' \
     --max-model-len 4096 \
     --max-num-seqs 8 \
     --dtype bfloat16 \
     --trust-remote-code \
     --port 8086
+
+{
+    "method": "medusa",
+    "model": "./vllm_medusa_h5",
+    "num_speculative_tokens": 5
+}
