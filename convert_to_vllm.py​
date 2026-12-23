@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""
+convert_to_vllm.py
+将 train_medusa_qwen3_8b_v2.py 训练得到的 medusa_heads_best.pt 转换为 vLLM 格式。
+
+用法：
+    # 先安装依赖（如果没装）
+    pip install safetensors
+
+    # 转换 h=3
+    python convert_to_vllm.py --checkpoint_dir ./medusa_qwen3_8b_h3 --output_dir ./vllm_medusa_h3
+
+    # 转换 h=5
+    python convert_to_vllm.py --checkpoint_dir ./medusa_qwen3_8b_h5 --output_dir ./vllm_medusa_h5
+"""
+
+import os
+import json
+import argparse
+import torch
+from safetensors.torch import save_file
+
+
+def convert_state_dict(state_dict, head_type):
+    """
+    将训练脚本保存的 state_dict 键名映射为 vLLM 期望的键名。
+    训练脚本键名格式：heads.{i}.fc.weight  (linear) 或 heads.{i}.net.{j}.weight  (mlp)
+    vLLM 期望格式：blocks.{i}.layers.{j}.weight
+    """
+    new_state_dict = {}
+    for key, value in state_dict.items():
+        if key.startswith("heads."):
+            parts = key.split(".")
+            head_id = parts[1]
+            if head_type == "linear":
+                # heads.{i}.fc.weight -> blocks.{i}.layers.0.weight
+                new_key = f"blocks.{head_id}.layers.0.weight"
+            elif head_type == "mlp":
+                # heads.{i}.net.0.weight -> blocks.{i}.layers.0.weight
+                # heads.{i}.net.2.weight -> blocks.{i}.layers.1.weight  (跳过激活层)
+                layer_idx = int(parts[3])
+                # 只映射线性层（0和2），忽略GELU（无参数）
+                new_layer_idx = 0 if layer_idx == 0 else 1
+                new_key = f"blocks.{head_id}.layers.{new_layer_idx}.weight"
+            else:
+                raise ValueError(f"Unsupported head_type: {head_type}")
+            new_state_dict[new_key] = value
+        else:
+            # 非 heads 参数原样保留（如果有）
+            new_state_dict[key] = value
+    return new_state_dict
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Convert Medusa heads to vLLM format")
+    parser.add_argument("--checkpoint_dir", type=str, required=True,
+                        help="训练输出目录，内含 medusa_heads_best.pt 和 medusa_config.json")
+    parser.add_argument("--output_dir", type=str, required=True,
+                        help="vLLM 格式输出目录")
+    args = parser.parse_args()
+
+    # ---- 读取训练配置 ----
+    config_path = os.path.join(args.checkpoint_dir, "medusa_config.json")
+    if not os.path.exists(config_path):
+        raise FileNotFoundError(f"找不到 {config_path}，请确认训练已生成 medusa_config.json")
+    with open(config_path, "r") as f:
+        config = json.load(f)
+
+    num_heads = config["num_heads"]
+    head_type = config["head_type"]
+    hidden_size = config["hidden_size"]
+    vocab_size = config["vocab_size"]
+    print(f"配置信息: num_heads={num_heads}, head_type={head_type}, hidden_size={hidden_size}, vocab_size={vocab_size}")
+
+    # ---- 加载权重 ----
+    ckpt_path = os.path.join(args.checkpoint_dir, "medusa_heads_best.pt")
+    if not os.path.exists(ckpt_path):
+        raise FileNotFoundError(f"找不到 {ckpt_path}")
+    state_dict = torch.load(ckpt_path, map_location="cpu")
+    print(f"原始键名示例: {list(state_dict.keys())[:3]}")
+
+    # ---- 键名映射 ----
+    new_state_dict = convert_state_dict(state_dict, head_type)
+    print(f"映射后键名示例: {list(new_state_dict.keys())[:3]}")
+
+    # ---- 保存为 safetensors ----
+    os.makedirs(args.output_dir, exist_ok=True)
+    safetensors_path = os.path.join(args.output_dir, "model.safetensors")
+    save_file(new_state_dict, safetensors_path)
+    print(f"✅ 已保存权重到 {safetensors_path}")
+
+    # ---- 保存 vLLM 所需的 config.json ----
+    vllm_config = {
+        "medusa_num_heads": num_heads,
+        "medusa_num_layers": 1 if head_type == "linear" else 2,
+        "vocab_size": vocab_size,
+        "hidden_size": hidden_size,
+        "architectures": ["MedusaModel"],
+    }
+    config_out_path = os.path.join(args.output_dir, "config.json")
+    with open(config_out_path, "w") as f:
+        json.dump(vllm_config, f, indent=2)
+    print(f"✅ 已保存配置到 {config_out_path}")
+    print("\n🎉 转换完成！现在可以用 vLLM 加载：")
+    print(f"   --speculative-model {args.output_dir}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+# 2. 转换 h=3
+python convert_to_vllm.py \
+    --checkpoint_dir ./medusa_qwen3_8b_h3 \
+    --output_dir ./vllm_medusa_h3
+
+# 3. 转换 h=5
+python convert_to_vllm.py \
+    --checkpoint_dir ./medusa_qwen3_8b_h5 \
+    --output_dir ./vllm_medusa_h5
+
+python -m vllm.entrypoints.openai.api_server \
+    --model /dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B \
+    --speculative-model ./vllm_medusa_h3 \
+    --num-speculative-heads 3 \
+    --max-model-len 4096 \
+    --max-num-seqs 8 \
+    --dtype bfloat16 \
+    --trust-remote-code \
+    --port 8086
