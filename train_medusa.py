@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 train_medusa_qwen3_8b_v2.py
-Medusa-1 训练脚本（修复版）：
+Medusa-1 训练脚本（修复版 + 早停 + Best Checkpoint）：
   - Padding 位置正确屏蔽
   - 使用 Qwen3 Chat Template
   - 梯度累积尾部处理
@@ -9,6 +9,8 @@ Medusa-1 训练脚本（修复版）：
   - LR Scheduler + Warmup
   - Per-head loss 监控
   - 可选验证集
+  - 【新增】Early Stopping (--patience)
+  - 【新增】只保存 val loss 最低的权重 (medusa_heads_best.pt)
 """
 
 import os
@@ -36,7 +38,7 @@ def parse_args():
                         help="linear=纯Linear(Medusa-1), mlp=2层(Medusa-2风格)")
     parser.add_argument("--head_hidden_scale", type=float, default=0.25, help="MLP head 的中间层缩放")
     # 训练超参
-    parser.add_argument("--max_length", type=int, default=1024)
+    parser.add_argument("--max_length", type=int, default=1024, help="训练时上下文窗口（train_max_length）")
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--lr", type=float, default=3e-4)
@@ -45,7 +47,9 @@ def parse_args():
     parser.add_argument("--grad_accum_steps", type=int, default=4)
     parser.add_argument("--save_dir", type=str, default="./medusa_output")
     parser.add_argument("--log_interval", type=int, default=50)
-    parser.add_argument("--val_interval", type=int, default=500, help="每N步验证一次")
+    parser.add_argument("--val_interval", type=int, default=500, help="每N步验证一次（仅日志）")
+    # 【新增】早停
+    parser.add_argument("--patience", type=int, default=1, help="连续 N 个 epoch val loss 不降则停止")
     return parser.parse_args()
 
 # ============================ 数据集 ============================
@@ -66,8 +70,6 @@ class ShareGPTDataset(Dataset):
 
     def __getitem__(self, idx):
         item = self.samples[idx]
-
-        # 提取对话
         if "conversations" in item:
             convs = item["conversations"]
         elif "messages" in item:
@@ -75,7 +77,6 @@ class ShareGPTDataset(Dataset):
         else:
             convs = item
 
-        # 角色映射 + 构造 messages
         messages = []
         for turn in convs:
             raw_role = turn.get("from", turn.get("role", "user"))
@@ -83,19 +84,12 @@ class ShareGPTDataset(Dataset):
             value = turn.get("value", turn.get("content", ""))
             messages.append({"role": role, "content": value})
 
-        # 使用 Qwen3 原生 Chat Template
         text = self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=False
+            messages, tokenize=False, add_generation_prompt=False
         )
-
         enc = self.tokenizer(
-            text,
-            truncation=True,
-            max_length=self.max_length,
-            padding="max_length",
-            return_tensors="pt"
+            text, truncation=True, max_length=self.max_length,
+            padding="max_length", return_tensors="pt"
         )
         return {
             "input_ids": enc["input_ids"].squeeze(0),
@@ -103,7 +97,6 @@ class ShareGPTDataset(Dataset):
         }
 
 def load_and_split_data(data_path, tokenizer, max_length, val_ratio):
-    """加载数据并拆分训练/验证"""
     print(f"Loading data from {data_path}...")
     if data_path.endswith(".jsonl"):
         with open(data_path, "r", encoding="utf-8") as f:
@@ -121,19 +114,15 @@ def load_and_split_data(data_path, tokenizer, max_length, val_ratio):
         raise ValueError("Unsupported format")
 
     print(f"Total samples: {len(samples)}")
-
-    # 拆分
     n_val = max(1, int(len(samples) * val_ratio))
     train_samples = samples[:-n_val]
     val_samples = samples[-n_val:]
-
     train_ds = ShareGPTDataset(train_samples, tokenizer, max_length)
     val_ds = ShareGPTDataset(val_samples, tokenizer, max_length)
     return train_ds, val_ds
 
 # ============================ Medusa Heads ============================
 class LinearHead(nn.Module):
-    """Medusa-1 原版：纯 Linear"""
     def __init__(self, hidden_size, vocab_size):
         super().__init__()
         self.fc = nn.Linear(hidden_size, vocab_size, bias=False)
@@ -141,7 +130,6 @@ class LinearHead(nn.Module):
         return self.fc(x)
 
 class MLPHead(nn.Module):
-    """Medusa-2 风格：浅层 MLP"""
     def __init__(self, hidden_size, vocab_size, intermediate_scale=0.25):
         super().__init__()
         intermediate = int(hidden_size * intermediate_scale)
@@ -168,40 +156,29 @@ class MedusaHeads(nn.Module):
 
 # ============================ Loss ============================
 def compute_medusa_loss(hidden_states, input_ids, attention_mask, medusa_heads, ignore_index=-100):
-    """
-    修复：正确使用 labels + attention_mask 屏蔽 padding
-    """
     logits_list = medusa_heads(hidden_states)
     loss_fct = nn.CrossEntropyLoss(ignore_index=ignore_index, reduction='sum')
     total_loss = 0.0
     total_tokens = 0
     head_losses = {}
-
-    # 构建 base labels（屏蔽 padding）
     labels = input_ids.clone()
     labels[attention_mask == 0] = ignore_index
 
     for i, logits in enumerate(logits_list):
-        # 第 i 个 head 预测 t+i+1 位置
-        # labels 向右偏移 i+1
         if i == 0:
             shift_logits = logits[:, :-1, :].contiguous()
             shift_labels = labels[:, 1:].contiguous()
         else:
             shift_logits = logits[:, :-i-1, :].contiguous()
             shift_labels = labels[:, i+1:].contiguous()
-
         min_len = min(shift_logits.size(1), shift_labels.size(1))
         shift_logits = shift_logits[:, :min_len, :]
         shift_labels = shift_labels[:, :min_len]
-
-        # 只统计非 ignore 的 token 数
         valid_mask = (shift_labels != ignore_index)
         n_valid = valid_mask.sum().item()
         if n_valid == 0:
             head_losses[f"head_{i}"] = 0.0
             continue
-
         loss_i = loss_fct(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1))
         total_loss += loss_i
         total_tokens += n_valid
@@ -226,19 +203,15 @@ def validate(base_model, medusa_heads, dataloader, device):
     total_loss = 0.0
     total_tokens = 0
     loss_fct = nn.CrossEntropyLoss(ignore_index=-100, reduction='sum')
-
     for batch in dataloader:
         input_ids = batch["input_ids"].to(device)
         attention_mask = batch["attention_mask"].to(device)
-
         with autocast(dtype=torch.bfloat16):
             outputs = base_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
             hidden_states = outputs.hidden_states[-1]
-
             logits_list = medusa_heads(hidden_states)
             labels = input_ids.clone()
             labels[attention_mask == 0] = -100
-
             for i, logits in enumerate(logits_list):
                 if i == 0:
                     sl = logits[:, :-1, :].contiguous()
@@ -252,7 +225,6 @@ def validate(base_model, medusa_heads, dataloader, device):
                 if valid > 0:
                     total_loss += loss_fct(sl.view(-1, sl.size(-1)), lb.view(-1)).item()
                     total_tokens += valid
-
     medusa_heads.train()
     return total_loss / max(total_tokens, 1)
 
@@ -276,34 +248,30 @@ def main():
     # ---- Base Model (Frozen) ----
     print(f"Loading base model from {model_path}...")
     base_model = AutoModelForCausalLM.from_pretrained(
-        model_path,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-        use_cache=False,  # 修复：训练时禁用 KV cache
+        model_path, torch_dtype=torch.bfloat16, device_map="auto", use_cache=False,
     )
     for param in base_model.parameters():
         param.requires_grad = False
     base_model.eval()
-    print("Base model loaded and frozen.")
 
     # ---- Medusa Heads ----
     hidden_size = base_model.config.hidden_size
     vocab_size = base_model.config.vocab_size
     medusa_heads = MedusaHeads(hidden_size, vocab_size, args.num_heads, args.head_type, args.head_hidden_scale)
     medusa_heads = medusa_heads.to(device, dtype=torch.bfloat16)
-    print(f"Medusa heads created: {args.num_heads} heads, type={args.head_type}")
 
-    # ---- Optimizer ----
+    # ---- Optimizer & Scheduler ----
     optimizer = torch.optim.AdamW(medusa_heads.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-
-    # ---- LR Scheduler ----
     num_training_steps = len(train_loader) * args.epochs // args.grad_accum_steps
     num_warmup_steps = int(num_training_steps * args.warmup_ratio)
     scheduler = get_lr_scheduler(optimizer, num_warmup_steps, num_training_steps)
-    print(f"Training steps: {num_training_steps}, warmup: {num_warmup_steps}")
+
+    # 【新增】早停 & Best Checkpoint 状态
+    best_val_loss = float('inf')
+    patience_counter = 0
+    os.makedirs(args.save_dir, exist_ok=True)
 
     # ---- Training ----
-    os.makedirs(args.save_dir, exist_ok=True)
     global_step = 0
     accum_loss = 0.0
 
@@ -322,7 +290,6 @@ def main():
             with autocast(dtype=torch.bfloat16):
                 loss, head_losses = compute_medusa_loss(hidden_states, input_ids, attention_mask, medusa_heads)
 
-            # 梯度累积（缩放）
             scaled_loss = loss / args.grad_accum_steps
             scaled_loss.backward()
             accum_loss += loss.item()
@@ -331,7 +298,6 @@ def main():
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
-
                 avg_loss = accum_loss / args.grad_accum_steps
                 epoch_loss += avg_loss
                 lr = scheduler.get_last_lr()[0]
@@ -340,12 +306,12 @@ def main():
                 accum_loss = 0.0
                 global_step += 1
 
-                # 验证
+                # 步骤级验证（仅日志，不影响早停）
                 if global_step % args.val_interval == 0:
-                    val_loss = validate(base_model, medusa_heads, val_loader, device)
-                    print(f"  → Val Loss: {val_loss:.4f}")
+                    val_loss_log = validate(base_model, medusa_heads, val_loader, device)
+                    print(f"  → [Log] Val Loss: {val_loss_log:.4f}")
 
-        # 修复：梯度累积尾部处理
+        # 梯度累积尾部
         if (step + 1) % args.grad_accum_steps != 0:
             remaining = (step + 1) % args.grad_accum_steps
             optimizer.step()
@@ -353,17 +319,25 @@ def main():
             optimizer.zero_grad()
             print(f"  → Tail update: {remaining} steps flushed")
 
-        # 每个 epoch 结束保存
-        save_path = os.path.join(args.save_dir, f"medusa_heads_epoch{epoch+1}.pt")
-        torch.save(medusa_heads.state_dict(), save_path)
-        print(f"Saved epoch {epoch+1} to {save_path}")
+        # ========== 【新增】Epoch 结束：验证 + 早停 + 保存 Best ==========
+        epoch_val_loss = validate(base_model, medusa_heads, val_loader, device)
+        print(f"Epoch {epoch+1} | Epoch Val Loss: {epoch_val_loss:.4f} | Best Val Loss: {best_val_loss:.4f}")
 
-    # 最终保存
-    final_path = os.path.join(args.save_dir, "medusa_heads_final.pt")
-    torch.save(medusa_heads.state_dict(), final_path)
-    print(f"Final weights saved to {final_path}")
+        if epoch_val_loss < best_val_loss:
+            best_val_loss = epoch_val_loss
+            patience_counter = 0
+            best_path = os.path.join(args.save_dir, "medusa_heads_best.pt")
+            torch.save(medusa_heads.state_dict(), best_path)
+            print(f"  → ✅ New best! Saved best weights to {best_path}")
+        else:
+            patience_counter += 1
+            print(f"  → ❌ No improvement. Patience {patience_counter}/{args.patience}")
+            if patience_counter >= args.patience:
+                print(f"  → 🛑 Early stopping triggered at epoch {epoch+1}")
+                break
+        # =============================================================
 
-    # 保存配置
+    # ---- 保存配置（只保存一次）----
     config = {
         "base_model": model_path,
         "num_heads": args.num_heads,
@@ -372,35 +346,77 @@ def main():
         "vocab_size": vocab_size,
         "max_length": args.max_length,
         "method": "medusa-1",
+        "best_val_loss": best_val_loss,
     }
     with open(os.path.join(args.save_dir, "medusa_config.json"), "w") as f:
         json.dump(config, f, indent=2)
-    print("Training complete!")
+    print(f"Training complete! Best val loss: {best_val_loss:.4f}")
 
 if __name__ == "__main__":
     main()
 
 
-# # 训练 h=3
-# python train_medusa_qwen3_8b.py \
-#     --local_model_path /path/to/Qwen3-8B \
-#     --data_path ./data/sharegpt.jsonl \
-#     --num_heads 3 \
-#     --max_length 1024 \
-#     --batch_size 1 \
-#     --epochs 3 \
-#     --lr 1e-3 \
-#     --grad_accum_steps 4 \
-#     --save_dir ./medusa_qwen3_8b_h3
 
-# # 训练 h=5
-# python train_medusa_qwen3_8b.py \
-#     --local_model_path /path/to/Qwen3-8B \
-#     --data_path ./data/sharegpt.jsonl \
-#     --num_heads 5 \
-#     --max_length 1024 \
-#     --batch_size 1 \
-#     --epochs 3 \
-#     --lr 1e-3 \
-#     --grad_accum_steps 4 \
-#     --save_dir ./medusa_qwen3_8b_h5
+
+
+
+
+
+#!/bin/bash
+# ============================================================
+# run_train.sh
+# Medusa-1 训练脚本（实验三）
+#   - h=3 / h=5
+#   - ShareGPT 数据集
+#   - 早停 patience=1
+#   - 只保存 best checkpoint
+#   - train_max_length=1024
+# ============================================================
+
+set -e  # 出错即停
+
+# ============ 基础路径（按需修改） ============
+MODEL_PATH="/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B"
+DATA_PATH="/home/xa00430/modeltest/data/sharegpt.jsonl"   # ← 改成你的 ShareGPT 路径
+TRAIN_SCRIPT="./train_medusa_qwen3_8b_v2.py"
+
+# ============ 公共参数 ============
+COMMON_ARGS="\
+    --local_model_path ${MODEL_PATH} \
+    --data_path ${DATA_PATH} \
+    --head_type linear \
+    --max_length 1024 \
+    --batch_size 1 \
+    --epochs 3 \
+    --lr 3e-4 \
+    --grad_accum_steps 4 \
+    --warmup_ratio 0.05 \
+    --val_ratio 0.02 \
+    --val_interval 200 \
+    --patience 1
+"
+
+# ============ 训练 h=3 ============
+echo "=========================================="
+echo "  Training Medusa-1 h=3"
+echo "=========================================="
+python ${TRAIN_SCRIPT} \
+    ${COMMON_ARGS} \
+    --num_heads 3 \
+    --save_dir ./medusa_qwen3_8b_h3
+
+# ============ 训练 h=5 ============
+echo "=========================================="
+echo "  Training Medusa-1 h=5"
+echo "=========================================="
+python ${TRAIN_SCRIPT} \
+    ${COMMON_ARGS} \
+    --num_heads 5 \
+    --save_dir ./medusa_qwen3_8b_h5
+
+echo "=========================================="
+echo "  All training done!"
+echo "  Best weights:"
+echo "    h=3 → ./medusa_qwen3_8b_h3/medusa_heads_best.pt"
+echo "    h=5 → ./medusa_qwen3_8b_h5/medusa_heads_best.pt"
+echo "=========================================="
