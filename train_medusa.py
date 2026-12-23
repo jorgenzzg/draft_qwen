@@ -32,6 +32,7 @@ def parse_args():
     # 数据
     parser.add_argument("--data_path", type=str, required=True, help="ShareGPT .json/.jsonl")
     parser.add_argument("--val_ratio", type=float, default=0.02, help="验证集比例")
+    parser.add_argument("--max_samples", type=int, default=None, help="调试用：只加载前N条样本")
     # Medusa 结构
     parser.add_argument("--num_heads", type=int, default=5)
     parser.add_argument("--head_type", type=str, default="linear", choices=["linear", "mlp"],
@@ -96,7 +97,32 @@ class ShareGPTDataset(Dataset):
             "attention_mask": enc["attention_mask"].squeeze(0),
         }
 
-def load_and_split_data(data_path, tokenizer, max_length, val_ratio):
+# def load_and_split_data(data_path, tokenizer, max_length, val_ratio):
+#     print(f"Loading data from {data_path}...")
+#     if data_path.endswith(".jsonl"):
+#         with open(data_path, "r", encoding="utf-8") as f:
+#             samples = [json.loads(line) for line in f]
+#     elif data_path.endswith(".json"):
+#         with open(data_path, "r", encoding="utf-8") as f:
+#             data = json.load(f)
+#         if isinstance(data, list):
+#             samples = data
+#         elif isinstance(data, dict):
+#             samples = data.get("conversations", data.get("data", data.get("messages", [])))
+#         else:
+#             raise ValueError("Unknown JSON structure")
+#     else:
+#         raise ValueError("Unsupported format")
+
+#     print(f"Total samples: {len(samples)}")
+#     n_val = max(1, int(len(samples) * val_ratio))
+#     train_samples = samples[:-n_val]
+#     val_samples = samples[-n_val:]
+#     train_ds = ShareGPTDataset(train_samples, tokenizer, max_length)
+#     val_ds = ShareGPTDataset(val_samples, tokenizer, max_length)
+#     return train_ds, val_ds
+  
+def load_and_split_data(data_path, tokenizer, max_length, val_ratio, max_samples=None):
     print(f"Loading data from {data_path}...")
     if data_path.endswith(".jsonl"):
         with open(data_path, "r", encoding="utf-8") as f:
@@ -112,6 +138,11 @@ def load_and_split_data(data_path, tokenizer, max_length, val_ratio):
             raise ValueError("Unknown JSON structure")
     else:
         raise ValueError("Unsupported format")
+
+    # 如果指定了最大样本数，截断（用于快速测试）
+    if max_samples is not None and max_samples > 0:
+        samples = samples[:max_samples]
+        print(f"Truncated to {len(samples)} samples for quick testing")
 
     print(f"Total samples: {len(samples)}")
     n_val = max(1, int(len(samples) * val_ratio))
@@ -207,7 +238,7 @@ def validate(base_model, medusa_heads, dataloader, device):
         input_ids = batch["input_ids"].to(device)
         attention_mask = batch["attention_mask"].to(device)
         with autocast(dtype=torch.bfloat16):
-            outputs = base_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+            outputs = base_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, output_hidden_states=True)
             hidden_states = outputs.hidden_states[-1]
             logits_list = medusa_heads(hidden_states)
             labels = input_ids.clone()
@@ -241,7 +272,8 @@ def main():
         tokenizer.pad_token = tokenizer.eos_token
 
     # ---- Dataset ----
-    train_ds, val_ds = load_and_split_data(args.data_path, tokenizer, args.max_length, args.val_ratio)
+    #train_ds, val_ds = load_and_split_data(args.data_path, tokenizer, args.max_length, args.val_ratio)
+    train_ds, val_ds = load_and_split_data(args.data_path, tokenizer, args.max_length, args.val_ratio, args.max_samples)
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
 
@@ -284,7 +316,7 @@ def main():
             attention_mask = batch["attention_mask"].to(device)
 
             with torch.no_grad():
-                outputs = base_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+                outputs = base_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, output_hidden_states=True)
                 hidden_states = outputs.hidden_states[-1]
 
             with autocast(dtype=torch.bfloat16):
