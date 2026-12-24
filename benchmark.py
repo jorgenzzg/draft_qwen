@@ -346,12 +346,22 @@ def run_experiment(exp, prompts, gpu_mon):
 
         round_results.append({
             "round": rnd + 1,
+
+            # Performance metrics
             "TPOT_ms": tpot,
             "TPOT_source": tpot_source,
             "Batch_Avg_Token_Latency_ms": batch_avg_token_latency,
             "Output_TPS": out_tps,
+
+            # Speculative decoding metrics
+            "Num_Drafts": nd,
+            "Num_Draft_Tokens": ndt,
+            "Num_Accepted_Tokens": na,
+
             "Acceptance_Rate_percent": acc_rate,
             "Acceptance_Length": acc_len,
+
+            # Memory
             "GPU_Memory_GB": gpu_mem,
         })
         logger.info(
@@ -371,8 +381,17 @@ def run_experiment(exp, prompts, gpu_mon):
         "TPOT_ms",
         "Batch_Avg_Token_Latency_ms",
         "Output_TPS",
+
+        # Raw speculative counters
+        "Num_Drafts",
+        "Num_Draft_Tokens",
+        "Num_Accepted_Tokens",
+
+        # Derived speculative metrics
         "Acceptance_Rate_percent",
         "Acceptance_Length",
+
+        # Memory
         "GPU_Memory_GB",
     ]
     for key in metric_keys:
