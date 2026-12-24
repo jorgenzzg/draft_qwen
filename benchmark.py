@@ -1,6 +1,6 @@
 # ============================================================
 # benchmark.py  (fixed for vLLM 0.27.1)
-# ===== NEW: 多维度显存统计（日志拆分 + cache_config block 换算 + kv_cache_usage_perc）=====
+# ===== NEW: 多维度显存统计 + 派生指标(TPS_per_GB/Delta) + 正文表/附录表分开导出 =====
 # ============================================================
 
 # CUDA_ROOT=/opt/cuda/cuda-13.0
@@ -78,7 +78,6 @@ class VLLMLogCapture(logging.Handler):
         "Model weights took 10.23 GiB"
         "the rest of the memory reserved for KV Cache is 6.38GiB"
         "GPU KV cache size: 401226 tokens"
-    这些是最权威的权重/KV拆分，比猜 API 稳。
     """
     def __init__(self):
         super().__init__(level=logging.INFO)
@@ -111,14 +110,7 @@ class VLLMLogCapture(logging.Handler):
 # ===== NEW: vLLM 内部显存构成采集 =====
 # ============================================================
 def get_vllm_mem_breakdown(llm, cap=None):
-    """
-    读取 vLLM 内部显存构成，而不是整卡 used。
-    三大数据源：
-      1) 启动日志（cap）：weights / KV pool（GiB）——最准
-      2) cache_config：num_gpu_blocks * bytes_per_block 换算 KV 池
-      3) get_metrics()：vllm:kv_cache_usage_perc 运行时占用
-    返回 dict，单位 GB；拿不到的字段为 None。
-    """
+    """读取 vLLM 内部显存构成（日志 / cache_config block / kv_cache_usage_perc）。"""
     info = {
         "weight_GB": None,
         "kv_cache_total_GB": None,
@@ -132,7 +124,6 @@ def get_vllm_mem_breakdown(llm, cap=None):
         "torch_peak_allocated_GB": torch.cuda.max_memory_allocated() / 1024**3,
     }
 
-    # ---- 先把日志抓到的填进去（优先级最高）----
     if cap is not None:
         info["weight_GB"] = cap.weight_GB
         info["kv_cache_total_GB"] = cap.kv_pool_GB
@@ -142,19 +133,15 @@ def get_vllm_mem_breakdown(llm, cap=None):
     except Exception:
         return info
 
-    # ---- cache_config：block 数 / block_size / util ----
     cache_cfg = getattr(engine, "cache_config", None)
     if cache_cfg is not None:
         nb = getattr(cache_cfg, "num_gpu_blocks", None)
-        # V1 里可能是 None，尝试从 num_blocks 兜底
         if nb is None:
             nb = getattr(cache_cfg, "num_blocks", None)
         info["num_gpu_blocks"] = nb
         info["block_size"] = getattr(cache_cfg, "block_size", None)
         info["gpu_mem_util"] = getattr(cache_cfg, "gpu_memory_utilization", None)
 
-    # ---- 用 block 数换算 KV 池总大小（日志没抓到时的兜底）----
-    #   bytes_per_block = 2(K,V) * num_layers * block_size * num_kv_heads * head_size * dtype_size
     if info["kv_cache_total_GB"] is None and info["num_gpu_blocks"]:
         try:
             model_cfg = engine.model_config
@@ -170,14 +157,12 @@ def get_vllm_mem_breakdown(llm, cap=None):
         except Exception as e:
             logger.debug(f"KV bytes estimate failed: {e}")
 
-    # ---- 运行时 KV 使用率 ----
     try:
         m = llm.get_metrics()
         perc = None
         if isinstance(m, (list, tuple)):
             for metric in m:
-                name = str(getattr(metric, "name", ""))
-                if name == "vllm:kv_cache_usage_perc":
+                if str(getattr(metric, "name", "")) == "vllm:kv_cache_usage_perc":
                     perc = _to_float(getattr(metric, "value", 0.0))
                     break
         elif isinstance(m, dict):
@@ -211,71 +196,53 @@ def load_prompts(path, n, seed):
 # Metrics helpers
 # ============================================================
 def extract_tpot_ms(outputs, debug=False):
-    """
-    根据 vLLM 0.27.1 的 RequestStateStats 计算 per-request TPOT。
-    TPOT = (last_token_ts - first_token_ts) / (num_generation_tokens - 1)
-    """
+    """TPOT = (last_token_ts - first_token_ts) / (num_generation_tokens - 1)"""
     tpot_list = []
     reasons = {
-        "no_metrics": 0,
-        "no_outputs": 0,
-        "missing_timestamps": 0,
-        "invalid_token_count": 0,
-        "invalid_timestamp": 0,
+        "no_metrics": 0, "no_outputs": 0, "missing_timestamps": 0,
+        "invalid_token_count": 0, "invalid_timestamp": 0,
     }
-
     for i, out in enumerate(outputs):
         metrics = getattr(out, "metrics", None)
         if metrics is None:
             reasons["no_metrics"] += 1
             continue
-
         output_list = getattr(out, "outputs", None)
         if not output_list:
             reasons["no_outputs"] += 1
             continue
-
         first_ts = getattr(metrics, "first_token_ts", None)
         last_ts = getattr(metrics, "last_token_ts", None)
         n_tok = getattr(metrics, "num_generation_tokens", None)
-
         if n_tok is None:
             token_ids = getattr(output_list[0], "token_ids", None)
             n_tok = len(token_ids) if token_ids is not None else 0
-
         try:
             n_tok = int(n_tok)
         except (TypeError, ValueError):
             n_tok = 0
-
         if first_ts is None or last_ts is None:
             reasons["missing_timestamps"] += 1
             continue
-
         try:
             first_ts = float(first_ts)
             last_ts = float(last_ts)
         except (TypeError, ValueError):
             reasons["invalid_timestamp"] += 1
             continue
-
         if n_tok <= 1 or last_ts < first_ts:
             reasons["invalid_token_count"] += 1
             continue
-
         tpot_ms = (last_ts - first_ts) / (n_tok - 1) * 1000.0
         if tpot_ms >= 0:
             tpot_list.append(tpot_ms)
-
         if debug:
             logger.info(
                 "Output %d TPOT: first_ts=%.6f, last_ts=%.6f, num_tokens=%d, TPOT=%.3f ms",
                 i, first_ts, last_ts, n_tok, tpot_ms,
             )
-
     if debug:
         logger.info("TPOT extraction: valid=%d, reasons=%s", len(tpot_list), reasons)
-
     if not tpot_list:
         return None
     return sum(tpot_list) / len(tpot_list)
@@ -309,6 +276,33 @@ def parse_spec_metrics(metrics_obj):
     )
 
 # ============================================================
+# ===== NEW: 派生指标计算 =====
+# ============================================================
+def calc_tps_per_gb(tps, weight_gb, kv_total_gb):
+    """显存性价比：每 GB(权重+KV池) 的输出吞吐 tokens/s/GB。"""
+    if tps is None:
+        return None
+    denom, got = 0.0, False
+    if weight_gb is not None:
+        denom += weight_gb
+        got = True
+    if kv_total_gb is not None:
+        denom += kv_total_gb
+        got = True
+    if not got or denom <= 0:
+        return None
+    return round(tps / denom, 3)
+
+def calc_delta(base_avg, cur_avg, key):
+    """相对 baseline 的增量（cur - base）。"""
+    if not base_avg or not cur_avg:
+        return None
+    b, c = base_avg.get(key), cur_avg.get(key)
+    if b is None or c is None:
+        return None
+    return round(c - b, 3)
+
+# ============================================================
 # Experiment
 # ============================================================
 def run_experiment(exp, prompts, gpu_mon):
@@ -317,20 +311,17 @@ def run_experiment(exp, prompts, gpu_mon):
     spec = exp.get('config')
     logger.info(f"\n{'='*60}\nExperiment: {name}\n{'='*60}")
 
-    # ===== NEW: 挂载日志抓取器（必须在建 LLM 之前）=====
     cap = VLLMLogCapture()
     vllm_logger = logging.getLogger("vllm")
     vllm_logger.addHandler(cap)
     prev_level = vllm_logger.level
-    vllm_logger.setLevel(logging.INFO)  # 确保 INFO 能发出来
+    vllm_logger.setLevel(logging.INFO)
 
-    # Build LLM
     kwargs = {"model": MODEL_PATHS['target'], **VLLM_CONFIG}
     if spec:
         kwargs['speculative_config'] = spec
     llm = LLM(**kwargs)
 
-    # ===== NEW: 卸载日志抓取器 =====
     try:
         vllm_logger.removeHandler(cap)
         vllm_logger.setLevel(prev_level)
@@ -343,21 +334,17 @@ def run_experiment(exp, prompts, gpu_mon):
 
     sp = SamplingParams(temperature=TEMPERATURE, max_tokens=MAX_NEW_TOKENS, ignore_eos=IGNORE_EOS)
 
-    # Warmup
     for _ in range(WARMUP_ROUNDS):
         llm.generate(prompts[:4], sp)
     llm.get_metrics()
 
-    # ===== NEW: warmup 后重置 torch 峰值统计 =====
     torch.cuda.reset_peak_memory_stats()
 
-    # ---- 稳定显存采样（warmup 后，正式测试前）----
     gpu_mon.reset()
     gpu_mon.sample()
     stable_gpu_mem = gpu_mon.get_max()
     logger.info(f"Stable GPU memory after warmup: {stable_gpu_mem:.2f} GB")
 
-    # ===== NEW: 采集一次启动后的显存构成（权重/KV池不随轮次变）=====
     base_bd = get_vllm_mem_breakdown(llm, cap=cap)
     logger.info(
         "Mem breakdown: weight=%s GB, KV_total=%s GB, blocks=%s, block_size=%s, util=%s",
@@ -368,7 +355,6 @@ def run_experiment(exp, prompts, gpu_mon):
         base_bd["gpu_mem_util"],
     )
 
-    # Test rounds
     round_results = []
     for rnd in range(TEST_ROUNDS):
         gpu_mon.reset()
@@ -392,19 +378,15 @@ def run_experiment(exp, prompts, gpu_mon):
         peak_gpu_mem = gpu_mon.get_max()
         gpu_mem = stable_gpu_mem
 
-        # ===== NEW: 采集本轮运行时显存构成（KV 使用率会随轮次变）=====
         bd = get_vllm_mem_breakdown(llm, cap=cap)
 
         total_tok = sum(len(o.outputs[0].token_ids) for o in outputs if o.outputs)
-
         tpot = extract_tpot_ms(outputs)
-
         batch_avg_token_latency = (
             elapsed / total_tok * 1000.0
             if elapsed > 0 and total_tok > 0
             else None
         )
-
         if tpot is not None:
             tpot_source = "per_request_timestamp"
         else:
@@ -414,18 +396,14 @@ def run_experiment(exp, prompts, gpu_mon):
                     f"Round {rnd + 1}: strict TPOT unavailable; "
                     "recording batch-average token latency separately"
                 )
-
         out_tps = total_tok / elapsed if elapsed > 0 else None
 
         nd = spec_after[0] - spec_before[0]
         ndt = spec_after[1] - spec_before[1]
         na = spec_after[2] - spec_before[2]
-
         if nd < 0 or ndt < 0 or na < 0:
             logger.warning("Speculative counters decreased: before=%s, after=%s", spec_before, spec_after)
-            nd = max(0.0, nd)
-            ndt = max(0.0, ndt)
-            na = max(0.0, na)
+            nd, ndt, na = max(0.0, nd), max(0.0, ndt), max(0.0, na)
 
         acc_rate = na / ndt * 100.0 if ndt > 0 else None
         acc_len = 1.0 + na / nd if nd > 0 else None
@@ -447,13 +425,14 @@ def run_experiment(exp, prompts, gpu_mon):
             "Acceptance_Rate_percent": acc_rate,
             "Acceptance_Length": acc_len,
             "GPU_Memory_GB": gpu_mem,
-            # ===== NEW: 多维度显存 =====
             "Weight_GB": bd["weight_GB"],
             "KV_Cache_Total_GB": bd["kv_cache_total_GB"],
             "KV_Cache_Used_GB": bd["kv_cache_used_GB"],
             "KV_Cache_Usage_Perc": bd["kv_cache_usage_perc"],
             "Torch_Allocated_GB": bd["torch_allocated_GB"],
             "Torch_Peak_Allocated_GB": bd["torch_peak_allocated_GB"],
+            # ===== NEW: 每轮也算一个 TPS_per_GB，便于看波动 =====
+            "TPS_per_GB": calc_tps_per_gb(out_tps, bd["weight_GB"], bd["kv_cache_total_GB"]),
         })
         logger.info(
             f"Round {rnd + 1}: "
@@ -464,44 +443,60 @@ def run_experiment(exp, prompts, gpu_mon):
             f"AccLen={fmt_metric(acc_len, 2)}, "
             f"Mem={fmt_metric(gpu_mem, 2)}GB (peak={fmt_metric(peak_gpu_mem, 2)}GB), "
             f"KVuse={fmt_metric(bd['kv_cache_usage_perc']*100 if bd['kv_cache_usage_perc'] is not None else None, 1)}%, "
-            f"Alloc={fmt_metric(bd['torch_allocated_GB'], 2)}GB"
+            f"Alloc={fmt_metric(bd['torch_allocated_GB'], 2)}GB, "
+            f"TPS_per_GB={fmt_metric(calc_tps_per_gb(out_tps, bd['weight_GB'], bd['kv_cache_total_GB']), 2)}"
         )
 
-    # Averages
     avg = {}
     metric_keys = [
-        "TPOT_ms",
-        "Batch_Avg_Token_Latency_ms",
-        "Output_TPS",
-        "Acceptance_Rate_percent",
-        "Acceptance_Length",
-        "GPU_Memory_GB",
-        # ===== NEW =====
-        "Weight_GB",
-        "KV_Cache_Total_GB",
-        "KV_Cache_Used_GB",
-        "KV_Cache_Usage_Perc",
-        "Torch_Allocated_GB",
-        "Torch_Peak_Allocated_GB",
+        "TPOT_ms", "Batch_Avg_Token_Latency_ms", "Output_TPS",
+        "Acceptance_Rate_percent", "Acceptance_Length", "GPU_Memory_GB",
+        "Weight_GB", "KV_Cache_Total_GB", "KV_Cache_Used_GB",
+        "KV_Cache_Usage_Perc", "Torch_Allocated_GB", "Torch_Peak_Allocated_GB",
+        "TPS_per_GB",  # ===== NEW =====
     ]
     for key in metric_keys:
         vals = [r.get(key) for r in round_results if r.get(key) is not None]
         avg[key] = sum(vals) / len(vals) if vals else None
 
-    # Cleanup
     del llm
     torch.cuda.empty_cache()
-
     return {'name': name, 'method': method, 'rounds': round_results, 'avg': avg}
 
 def fmt_metric(value, digits=2, default="N/A"):
-    """安全格式化可能为 None 的数值。"""
     if value is None:
         return default
     try:
         return f"{float(value):.{digits}f}"
     except (TypeError, ValueError):
         return default
+
+# ============================================================
+# ===== NEW: 正文表 / 附录表 列定义 =====
+# ============================================================
+# 正文结论表：进论文，精简硬核
+MAIN_FIELDS = [
+    "TPOT_ms",
+    "TPOT_Speedup",
+    "Output_TPS",
+    "Acceptance_Rate_percent",
+    "Acceptance_Length",
+    "Weight_GB",
+    "KV_Cache_Total_GB",
+    "TPS_per_GB",
+]
+# 附录表：可追溯、防质疑
+APPENDIX_FIELDS = [
+    "TPOT_source",
+    "Batch_Avg_Token_Latency_ms",
+    "KV_Cache_Used_GB",
+    "KV_Cache_Usage_Perc",
+    "Torch_Allocated_GB",
+    "Torch_Peak_Allocated_GB",
+    "GPU_Memory_GB",
+    "Delta_Weight_GB",
+    "Delta_KV_Pool_GB",
+]
 
 # ============================================================
 # Main
@@ -519,33 +514,59 @@ def main():
         if exp['method'] == 'baseline' and res['avg']['TPOT_ms']:
             baseline_tpot = res['avg']['TPOT_ms']
 
-    # Build summary
-    rows = []
-    for res in all_results:
-        row = {'Experiment': res['name'], 'Method': res['method']}
-        for f in METRIC_FIELDS:
-            if f == 'TPOT_Speedup':
-                if baseline_tpot and res['avg']['TPOT_ms']:
-                    row[f] = round(baseline_tpot / res['avg']['TPOT_ms'], 3)
-                elif res['method'] == 'baseline':
-                    row[f] = 1.00
-                else:
-                    row[f] = None
-            else:
-                row[f] = res['avg'].get(f)
-        # ===== NEW: 把多维度显存也写进 summary 行 =====
-        for mem_key in [
-            "Weight_GB", "KV_Cache_Total_GB", "KV_Cache_Used_GB",
-            "KV_Cache_Usage_Perc", "Torch_Allocated_GB", "Torch_Peak_Allocated_GB",
-        ]:
-            row[mem_key] = res['avg'].get(mem_key)
-        rows.append(row)
+    # 找 baseline 的 avg，用于算 Delta
+    baseline_avg = next(
+        (r['avg'] for r in all_results if r['method'] == 'baseline'), None
+    )
 
-    df = pd.DataFrame(rows)
-    df.to_csv(os.path.join(RESULT_DIR, 'summary.csv'), index=False)
+    main_rows, appendix_rows = [], []
+    for res in all_results:
+        # ---- 正文行 ----
+        main_row = {'Experiment': res['name'], 'Method': res['method']}
+        for f in MAIN_FIELDS:
+            if f == 'TPOT_Speedup':
+                if baseline_tpot and res['avg'].get('TPOT_ms'):
+                    main_row[f] = round(baseline_tpot / res['avg']['TPOT_ms'], 3)
+                elif res['method'] == 'baseline':
+                    main_row[f] = 1.00
+                else:
+                    main_row[f] = None
+            else:
+                # TPS_per_GB 优先用 avg 里已算好的；没有则现场算
+                if f == 'TPS_per_GB' and res['avg'].get('TPS_per_GB') is None:
+                    main_row[f] = calc_tps_per_gb(
+                        res['avg'].get('Output_TPS'),
+                        res['avg'].get('Weight_GB'),
+                        res['avg'].get('KV_Cache_Total_GB'),
+                    )
+                else:
+                    main_row[f] = res['avg'].get(f)
+        main_rows.append(main_row)
+
+        # ---- 附录行 ----
+        app_row = {'Experiment': res['name'], 'Method': res['method']}
+        for f in APPENDIX_FIELDS:
+            if f == 'Delta_Weight_GB':
+                app_row[f] = calc_delta(baseline_avg, res['avg'], 'Weight_GB')
+            elif f == 'Delta_KV_Pool_GB':
+                app_row[f] = calc_delta(baseline_avg, res['avg'], 'KV_Cache_Total_GB')
+            else:
+                app_row[f] = res['avg'].get(f)
+        appendix_rows.append(app_row)
+
+    df_main = pd.DataFrame(main_rows)
+    df_app = pd.DataFrame(appendix_rows)
+
+    # ===== 导出：正文表 + 附录表 + 全量明细 =====
+    df_main.to_csv(os.path.join(RESULT_DIR, 'summary.csv'), index=False)          # 正文（保持原文件名）
+    df_app.to_csv(os.path.join(RESULT_DIR, 'summary_appendix.csv'), index=False)  # 附录
     with open(os.path.join(RESULT_DIR, 'results.json'), 'w') as f:
         json.dump(all_results, f, indent=2, default=str)
-    logger.info(f"\n{df.to_string(index=False)}")
+
+    logger.info(f"\n===== 正文结论表 (summary.csv) =====")
+    logger.info(f"\n{df_main.to_string(index=False)}")
+    logger.info(f"\n===== 附录表 (summary_appendix.csv) =====")
+    logger.info(f"\n{df_app.to_string(index=False)}")
 
 if __name__ == '__main__':
     main()
