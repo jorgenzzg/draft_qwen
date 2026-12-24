@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from torch.cuda.amp import autocast
+from torch.amp import autocast
 
 # ============================ 参数 ============================
 def parse_args():
@@ -63,93 +63,209 @@ class ShareGPTDataset(Dataset):
     def __init__(self, samples, tokenizer, max_length):
         self.tokenizer = tokenizer
         self.max_length = max_length
-        self.samples = samples
-        print(f"Dataset size: {len(self.samples)}")
 
-    def __len__(self):
-        return len(self.samples)
+        self.samples = []
+        skipped = 0
 
-    def __getitem__(self, idx):
-        item = self.samples[idx]
+        for idx, item in enumerate(samples):
+            messages = self._convert_to_messages(item)
+
+            if not messages:
+                skipped += 1
+                continue
+
+            # 保存已经转换好的 messages，避免 __getitem__ 再次转换
+            self.samples.append(messages)
+
+        print(
+            f"Dataset size: {len(self.samples)}"
+            f" | Skipped invalid/empty samples: {skipped}"
+        )
+
+    @staticmethod
+    def _convert_to_messages(item):
+        """
+        将 ShareGPT 格式或标准 messages 格式转换为
+        tokenizer.apply_chat_template() 所需的格式。
+        """
+
+        if not isinstance(item, dict):
+            return []
+
         if "conversations" in item:
             convs = item["conversations"]
         elif "messages" in item:
             convs = item["messages"]
         else:
-            convs = item
+            return []
+
+        if not isinstance(convs, list):
+            return []
 
         messages = []
+
         for turn in convs:
-            raw_role = turn.get("from", turn.get("role", "user"))
-            role = ROLE_MAP.get(raw_role.lower(), raw_role)
+            if not isinstance(turn, dict):
+                continue
+
+            raw_role = turn.get("from", turn.get("role", ""))
             value = turn.get("value", turn.get("content", ""))
-            messages.append({"role": role, "content": value})
+
+            if not isinstance(raw_role, str):
+                continue
+
+            if not isinstance(value, str) or not value.strip():
+                continue
+
+            raw_role = raw_role.strip().lower()
+            role = ROLE_MAP.get(raw_role)
+
+            # 跳过未知角色
+            if role is None:
+                continue
+
+            messages.append({
+                "role": role,
+                "content": value.strip(),
+            })
+
+        return messages
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        messages = self.samples[idx]
+
+        # 防御性检查
+        if not messages:
+            raise RuntimeError(
+                f"Empty conversation after filtering, dataset index={idx}"
+            )
 
         text = self.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=False
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
         )
+
         enc = self.tokenizer(
-            text, truncation=True, max_length=self.max_length,
-            padding="max_length", return_tensors="pt"
+            text,
+            truncation=True,
+            max_length=self.max_length,
+            padding="max_length",
+            return_tensors="pt",
         )
+
         return {
             "input_ids": enc["input_ids"].squeeze(0),
             "attention_mask": enc["attention_mask"].squeeze(0),
         }
 
-# def load_and_split_data(data_path, tokenizer, max_length, val_ratio):
-#     print(f"Loading data from {data_path}...")
-#     if data_path.endswith(".jsonl"):
-#         with open(data_path, "r", encoding="utf-8") as f:
-#             samples = [json.loads(line) for line in f]
-#     elif data_path.endswith(".json"):
-#         with open(data_path, "r", encoding="utf-8") as f:
-#             data = json.load(f)
-#         if isinstance(data, list):
-#             samples = data
-#         elif isinstance(data, dict):
-#             samples = data.get("conversations", data.get("data", data.get("messages", [])))
-#         else:
-#             raise ValueError("Unknown JSON structure")
-#     else:
-#         raise ValueError("Unsupported format")
-
-#     print(f"Total samples: {len(samples)}")
-#     n_val = max(1, int(len(samples) * val_ratio))
-#     train_samples = samples[:-n_val]
-#     val_samples = samples[-n_val:]
-#     train_ds = ShareGPTDataset(train_samples, tokenizer, max_length)
-#     val_ds = ShareGPTDataset(val_samples, tokenizer, max_length)
-#     return train_ds, val_ds
-  
-def load_and_split_data(data_path, tokenizer, max_length, val_ratio, max_samples=None):
+def load_and_split_data(
+    data_path,
+    tokenizer,
+    max_length,
+    val_ratio,
+    max_samples=None,
+):
     print(f"Loading data from {data_path}...")
+
     if data_path.endswith(".jsonl"):
         with open(data_path, "r", encoding="utf-8") as f:
-            samples = [json.loads(line) for line in f]
+            samples = [
+                json.loads(line)
+                for line in f
+                if line.strip()
+            ]
+
     elif data_path.endswith(".json"):
         with open(data_path, "r", encoding="utf-8") as f:
             data = json.load(f)
+
         if isinstance(data, list):
             samples = data
+
         elif isinstance(data, dict):
-            samples = data.get("conversations", data.get("data", data.get("messages", [])))
+            samples = data.get(
+                "data",
+                data.get("conversations", data.get("messages", []))
+            )
+
         else:
             raise ValueError("Unknown JSON structure")
+
     else:
         raise ValueError("Unsupported format")
 
-    # 如果指定了最大样本数，截断（用于快速测试）
+    print(f"Original samples: {len(samples)}")
+
+    # --------------------------------------------------
+    # 过滤空样本和无效样本
+    # --------------------------------------------------
+    valid_samples = []
+    skipped_count = 0
+
+    for idx, item in enumerate(samples):
+        messages = ShareGPTDataset._convert_to_messages(item)
+
+        if not messages:
+            skipped_count += 1
+            print(f"Skipping empty/invalid sample at original index {idx}")
+            continue
+
+        valid_samples.append(item)
+
+    samples = valid_samples
+
+    print(f"Skipped samples: {skipped_count}")
+    print(f"Valid samples: {len(samples)}")
+
+    # --------------------------------------------------
+    # 过滤之后再截断 max_samples
+    # --------------------------------------------------
     if max_samples is not None and max_samples > 0:
         samples = samples[:max_samples]
         print(f"Truncated to {len(samples)} samples for quick testing")
 
-    print(f"Total samples: {len(samples)}")
+    if len(samples) < 2:
+        raise ValueError(
+            f"Not enough valid samples: {len(samples)}. "
+            "At least 2 samples are required for train/validation split."
+        )
+
+    print(f"Total samples used: {len(samples)}")
+
+    # --------------------------------------------------
+    # 划分训练集和验证集
+    # --------------------------------------------------
     n_val = max(1, int(len(samples) * val_ratio))
+    n_val = min(n_val, len(samples) - 1)
+
     train_samples = samples[:-n_val]
     val_samples = samples[-n_val:]
-    train_ds = ShareGPTDataset(train_samples, tokenizer, max_length)
-    val_ds = ShareGPTDataset(val_samples, tokenizer, max_length)
+
+    print(f"Train samples before Dataset: {len(train_samples)}")
+    print(f"Validation samples before Dataset: {len(val_samples)}")
+
+    train_ds = ShareGPTDataset(
+        train_samples,
+        tokenizer,
+        max_length,
+    )
+
+    val_ds = ShareGPTDataset(
+        val_samples,
+        tokenizer,
+        max_length,
+    )
+
+    if len(train_ds) == 0:
+        raise ValueError("Training dataset is empty after filtering.")
+
+    if len(val_ds) == 0:
+        raise ValueError("Validation dataset is empty after filtering.")
+
     return train_ds, val_ds
 
 # ============================ Medusa Heads ============================
@@ -237,7 +353,8 @@ def validate(base_model, medusa_heads, dataloader, device):
     for batch in dataloader:
         input_ids = batch["input_ids"].to(device)
         attention_mask = batch["attention_mask"].to(device)
-        with autocast(dtype=torch.bfloat16):
+        
+        with autocast("cuda", dtype=torch.bfloat16):
             outputs = base_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, output_hidden_states=True)
             hidden_states = outputs.hidden_states[-1]
             logits_list = medusa_heads(hidden_states)
@@ -280,7 +397,7 @@ def main():
     # ---- Base Model (Frozen) ----
     print(f"Loading base model from {model_path}...")
     base_model = AutoModelForCausalLM.from_pretrained(
-        model_path, torch_dtype=torch.bfloat16, device_map="auto", use_cache=False,
+        model_path, dtype=torch.bfloat16, device_map="auto", use_cache=False,
     )
     for param in base_model.parameters():
         param.requires_grad = False
@@ -319,7 +436,8 @@ def main():
                 outputs = base_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, output_hidden_states=True)
                 hidden_states = outputs.hidden_states[-1]
 
-            with autocast(dtype=torch.bfloat16):
+            
+            with autocast("cuda", dtype=torch.bfloat16):
                 loss, head_losses = compute_medusa_loss(hidden_states, input_ids, attention_mask, medusa_heads)
 
             scaled_loss = loss / args.grad_accum_steps
@@ -386,6 +504,13 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
+
 
 
 
