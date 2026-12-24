@@ -6,7 +6,7 @@
 import os
 
 # ============================================================
-# 1. Local Model Paths (与实验一完全一致)
+# 1. Local Model Paths
 # ============================================================
 MODEL_PATHS = {
     "target": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B",
@@ -16,36 +16,36 @@ MODEL_PATHS = {
 }
 
 # ============================================================
-# 2. vLLM Configuration (与实验一完全一致)
+# 2. vLLM Configuration
 # ============================================================
 VLLM_CONFIG = {
     "dtype": "bfloat16",
     "tensor_parallel_size": 1,
-    "gpu_memory_utilization": 0.50,   # ← 实验一的值，不要改
-    "max_model_len": 4096,            # ← 加回
-    "max_num_seqs": 4,                # ← 加回
-    "trust_remote_code": True,        # ← 加回
-    "seed": 42,                       # ← 加回
+    "gpu_memory_utilization": 0.50,
+    "max_model_len": 4096,
+    "max_num_seqs": 4,
+    "trust_remote_code": True,
+    "seed": 42,
     "enforce_eager": False,
     "disable_log_stats": False,
 }
 
 # ============================================================
-# 3. Dataset Configuration (与实验一完全一致)
+# 3. Dataset Configuration
 # ============================================================
-DATASET_PATH = "/home/xa00430/modeltest/data/Alpaca.parquet"  # ← 实验一的路径
+DATASET_PATH = "/home/xa00430/modeltest/data/Alpaca.parquet"
 MAX_SAMPLES = 100
 RANDOM_SEED = 42
 
 # ============================================================
-# 4. Generation Configuration (与实验一完全一致)
+# 4. Generation Configuration
 # ============================================================
-MAX_NEW_TOKENS = 256    # ← 实验一的值！不要改成 128
+MAX_NEW_TOKENS = 256
 TEMPERATURE = 0.0
 IGNORE_EOS = False
 
 # ============================================================
-# 5. Benchmark Configuration (与实验一完全一致)
+# 5. Benchmark Configuration
 # ============================================================
 WARMUP_ROUNDS = 1
 TEST_ROUNDS = 3
@@ -53,17 +53,19 @@ RESULT_DIR = "./results"
 LOG_DIR = "./logs"
 
 # ============================================================
-# 6. GPU Monitoring (与实验一完全一致)
+# 6. GPU Monitoring
 # ============================================================
 GPU_DEVICE_INDEX = 0
 ENABLE_GPU_MONITOR = True
 
 # ============================================================
-# 7. Metrics for summary (保留实验二的扩展字段)
+# 7. Metrics for summary
+# 注：benchmark.py 已改用文件内 MAIN_FIELDS / APPENDIX_FIELDS，
+#     此列表当前不被使用，保留仅作记录。
 # ============================================================
 METRIC_FIELDS = [
     'TPOT_ms',
-    'Batch_Avg_Token_Latency_ms',  # 实验二新增，不影响
+    'Batch_Avg_Token_Latency_ms',
     'Output_TPS',
     'Acceptance_Rate_percent',
     'Acceptance_Length',
@@ -73,34 +75,33 @@ METRIC_FIELDS = [
 
 # ============================================================
 # 8. Experiments
-# 实验一原有4组 + 步长消融6组 = 10组
+# 原有4组 + 步长消融6组 = 10组
 # ============================================================
 EXPERIMENTS = [
-    # ---- 原有四组（与实验一完全一致）----
+    # ---- 原有四组 ----
     {"name": "Baseline", "method": "baseline", "config": None},
     {"name": "Classic_06B_k5", "method": "classic",
      "config": {"model": MODEL_PATHS["draft_06b"], "num_speculative_tokens": 5}},
     {"name": "Classic_17B_k5", "method": "classic",
      "config": {"model": MODEL_PATHS["draft_17b"], "num_speculative_tokens": 5}},
+    # ↓ EAGLE3 三组都加了 "method": "eagle3"（必须）
     {"name": "EAGLE3_step3", "method": "eagle3",
-     "config": {"model": MODEL_PATHS["eagle3"], "num_speculative_tokens": 3}},
+     "config": {"method": "eagle3", "model": MODEL_PATHS["eagle3"], "num_speculative_tokens": 3}},
 
     # ---- 新增步长消融组 ----
-    # 0.6B: k=3, k=7
     {"name": "Classic_06B_k3", "method": "classic",
      "config": {"model": MODEL_PATHS["draft_06b"], "num_speculative_tokens": 3}},
     {"name": "Classic_06B_k7", "method": "classic",
      "config": {"model": MODEL_PATHS["draft_06b"], "num_speculative_tokens": 7}},
-    # 1.7B: k=3, k=7
     {"name": "Classic_17B_k3", "method": "classic",
      "config": {"model": MODEL_PATHS["draft_17b"], "num_speculative_tokens": 3}},
     {"name": "Classic_17B_k7", "method": "classic",
      "config": {"model": MODEL_PATHS["draft_17b"], "num_speculative_tokens": 7}},
-    # EAGLE3: step=2, step=4
+    # ↓ EAGLE3 步长消融同样加 "method": "eagle3"
     {"name": "EAGLE3_step2", "method": "eagle3",
-     "config": {"model": MODEL_PATHS["eagle3"], "num_speculative_tokens": 2}},
+     "config": {"method": "eagle3", "model": MODEL_PATHS["eagle3"], "num_speculative_tokens": 2}},
     {"name": "EAGLE3_step4", "method": "eagle3",
-     "config": {"model": MODEL_PATHS["eagle3"], "num_speculative_tokens": 4}},
+     "config": {"method": "eagle3", "model": MODEL_PATHS["eagle3"], "num_speculative_tokens": 4}},
 ]
 
 
