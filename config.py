@@ -1,4 +1,3 @@
-
 # ============================================================
 # config.py
 # Qwen3-8B Speculative Decoding Benchmark
@@ -21,34 +20,19 @@ import os
 
 MODEL_PATHS = {
     # Target model
-    "target": (
-        "/dataset_ns/XA/iVoT/xa00430/model/"
-        "basemodel/Qwen3-8B"
-    ),
+    "target": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B",
 
     # Classic draft models
-    "draft_06b": (
-        "/dataset_ns/XA/iVoT/xa00430/model/"
-        "basemodel/Qwen3-0.6B"
-    ),
-
-    "draft_17b": (
-        "/dataset_ns/XA/iVoT/xa00430/model/"
-        "basemodel/Qwen3-1.7B"
-    ),
+    "draft_06b": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-0.6B",
+    "draft_17b": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-1.7B",
 
     # EAGLE3
-    "eagle3": (
-        "/dataset_ns/XA/iVoT/xa00430/model/"
-        "basemodel/Qwen3-8B-speculator.eagle3"
-    ),
+    "eagle3": "/dataset_ns/XA/iVoT/xa00430/model/basemodel/Qwen3-8B-speculator.eagle3",
 
     # Medusa-1 converted checkpoints
     "medusa_h3": os.path.abspath("./vllm_medusa_h3"),
-
     "medusa_h5": os.path.abspath("./vllm_medusa_h5"),
 }
-
 
 # ============================================================
 # 2. vLLM Configuration
@@ -56,70 +40,47 @@ MODEL_PATHS = {
 
 VLLM_CONFIG = {
     "dtype": "bfloat16",
-
     "tensor_parallel_size": 1,
-
     "gpu_memory_utilization": 0.50,
-
     "max_model_len": 4096,
-
     "max_num_seqs": 4,
-
     "trust_remote_code": True,
-
     "seed": 42,
-
     "enforce_eager": False,
-
     "disable_log_stats": False,
 }
-
 
 # ============================================================
 # 3. Dataset Configuration
 # ============================================================
 
-DATASET_PATH = (
-    "/home/xa00430/modeltest/data/Alpaca.parquet"
-)
-
+DATASET_PATH = "/home/xa00430/modeltest/data/Alpaca.parquet"
 MAX_SAMPLES = 100
-
 RANDOM_SEED = 42
-
 
 # ============================================================
 # 4. Generation Configuration
 # ============================================================
 
 MAX_NEW_TOKENS = 256
-
 TEMPERATURE = 0.0
-
 IGNORE_EOS = False
-
 
 # ============================================================
 # 5. Benchmark Configuration
 # ============================================================
 
 WARMUP_ROUNDS = 1
-
 TEST_ROUNDS = 3
-
 RESULT_DIR = "./results"
-
 LOG_DIR = "./logs"
-
 
 # ============================================================
 # 6. GPU Monitoring
 # ============================================================
 
 GPU_DEVICE_INDEX = 0
-
 ENABLE_GPU_MONITOR = True
-
 
 # ============================================================
 # 7. Metrics for summary
@@ -135,28 +96,23 @@ METRIC_FIELDS = [
     "TPOT_Speedup",
 ]
 
-
 # ============================================================
 # 8. Experiment Configuration
 # ============================================================
 
 EXPERIMENTS = [
-
     # --------------------------------------------------------
     # A. Baseline
     # --------------------------------------------------------
-
     {
         "name": "Baseline",
         "method": "baseline",
         "config": None,
     },
 
-
     # --------------------------------------------------------
     # B. Classic Draft Model: Qwen3-0.6B
     # --------------------------------------------------------
-
     {
         "name": "Classic_06B_k3",
         "method": "classic",
@@ -166,7 +122,6 @@ EXPERIMENTS = [
             "num_speculative_tokens": 3,
         },
     },
-
     {
         "name": "Classic_06B_k5",
         "method": "classic",
@@ -176,7 +131,6 @@ EXPERIMENTS = [
             "num_speculative_tokens": 5,
         },
     },
-
     {
         "name": "Classic_06B_k7",
         "method": "classic",
@@ -187,11 +141,9 @@ EXPERIMENTS = [
         },
     },
 
-
     # --------------------------------------------------------
     # C. Classic Draft Model: Qwen3-1.7B
     # --------------------------------------------------------
-
     {
         "name": "Classic_17B_k3",
         "method": "classic",
@@ -201,7 +153,6 @@ EXPERIMENTS = [
             "num_speculative_tokens": 3,
         },
     },
-
     {
         "name": "Classic_17B_k5",
         "method": "classic",
@@ -211,7 +162,6 @@ EXPERIMENTS = [
             "num_speculative_tokens": 5,
         },
     },
-
     {
         "name": "Classic_17B_k7",
         "method": "classic",
@@ -222,11 +172,9 @@ EXPERIMENTS = [
         },
     },
 
-
     # --------------------------------------------------------
     # D. EAGLE3
     # --------------------------------------------------------
-
     {
         "name": "EAGLE3_step2",
         "method": "eagle3",
@@ -236,7 +184,6 @@ EXPERIMENTS = [
             "num_speculative_tokens": 2,
         },
     },
-
     {
         "name": "EAGLE3_step3",
         "method": "eagle3",
@@ -246,7 +193,6 @@ EXPERIMENTS = [
             "num_speculative_tokens": 3,
         },
     },
-
     {
         "name": "EAGLE3_step4",
         "method": "eagle3",
@@ -257,11 +203,9 @@ EXPERIMENTS = [
         },
     },
 
-
     # --------------------------------------------------------
     # E. Medusa-1
     # --------------------------------------------------------
-
     {
         "name": "Medusa_h3",
         "method": "medusa",
@@ -271,7 +215,6 @@ EXPERIMENTS = [
             "num_speculative_tokens": 3,
         },
     },
-
     {
         "name": "Medusa_h5",
         "method": "medusa",
@@ -281,53 +224,32 @@ EXPERIMENTS = [
             "num_speculative_tokens": 5,
         },
     },
-
 ]
-
 
 # ============================================================
 # 9. Experiment Validation
 # ============================================================
 
 def validate_config():
-
-    assert os.path.isdir(MODEL_PATHS["target"]), (
-        f"Target model not found: {MODEL_PATHS['target']}"
-    )
+    assert os.path.isdir(MODEL_PATHS["target"]), f"Target model not found: {MODEL_PATHS['target']}"
 
     for key in ["medusa_h3", "medusa_h5"]:
         model_dir = MODEL_PATHS[key]
+        assert os.path.isdir(model_dir), f"Medusa model directory not found: {model_dir}"
+        assert os.path.isfile(os.path.join(model_dir, "config.json")), f"Missing config.json: {model_dir}"
+        assert os.path.isfile(os.path.join(model_dir, "model.safetensors")), f"Missing model.safetensors: {model_dir}"
 
-        assert os.path.isdir(model_dir), (
-            f"Medusa model directory not found: {model_dir}"
-        )
-
-        assert os.path.isfile(
-            os.path.join(model_dir, "config.json")
-        ), f"Missing config.json: {model_dir}"
-
-        assert os.path.isfile(
-            os.path.join(model_dir, "model.safetensors")
-        ), f"Missing model.safetensors: {model_dir}"
-
-    assert os.path.isfile(DATASET_PATH), (
-        f"Dataset not found: {DATASET_PATH}"
-    )
+    assert os.path.isfile(DATASET_PATH), f"Dataset not found: {DATASET_PATH}"
 
     print("Configuration validation passed.")
-
     print(f"Target: {MODEL_PATHS['target']}")
-
     print(f"Medusa h3: {MODEL_PATHS['medusa_h3']}")
-
     print(f"Medusa h5: {MODEL_PATHS['medusa_h5']}")
-
     print(f"Total experiments: {len(EXPERIMENTS)}")
 
 
 if __name__ == "__main__":
     validate_config()
-
 
 
 
