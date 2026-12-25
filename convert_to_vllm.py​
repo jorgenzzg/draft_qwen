@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Convert Qwen3 Medusa ResBlock heads to vLLM Medusa format.
+Convert Qwen3 Medusa ResBlock heads -> vLLM 0.27.1 Medusa format.
 
-Training checkpoint:
-    heads.0.0.linear.weight
-    heads.0.0.linear.bias
-    heads.1.0.linear.weight
-    heads.1.0.linear.bias
+vLLM 0.27.1 medusa.py (verified):
+    self.layers = nn.ModuleList([
+        nn.Linear(hidden_size, hidden_size,
+                  bias=getattr(config, "medusa_fc_bias", False))
+        for _ in range(num_layers)
+    ])
+    => registered param names:
+        blocks.{head}.layers.{layer}.weight
+        blocks.{head}.layers.{layer}.bias   (only if medusa_fc_bias=True)
 
-vLLM output:
-    blocks.0.0.linear.weight
-    blocks.0.0.linear.bias
-    lm_heads.0.weight
-    lm_heads.1.weight
+    Legacy name "{head}.{layer}.linear.*" is remapped by loader ONLY when
+    no "blocks." prefix is present. Since we emit "blocks." prefix, we MUST
+    write the FINAL name directly: blocks.{head}.layers.{layer}.*
 
-The training heads use the base model lm_head:
-    logits = base_lm_head(ResBlock(hidden_states))
+Training checkpoint keys:
+    heads.{head}.{layer}.linear.weight
+    heads.{head}.{layer}.linear.bias
+    (or medusa_heads.* prefix)
 
-Therefore this converter copies the base model lm_head.weight
-to every vLLM lm_heads.{head}.weight.
+Output:
+    blocks.{head}.layers.{layer}.weight
+    blocks.{head}.layers.{layer}.bias
+    lm_heads.{head}.weight
 """
 import os
 import re
@@ -30,60 +36,73 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+
 def load_checkpoint(path):
     try:
-        obj=torch.load(path,map_location="cpu",weights_only=True)
+        obj = torch.load(path, map_location="cpu", weights_only=True)
     except TypeError:
-        obj=torch.load(path,map_location="cpu")
-    if isinstance(obj,dict):
-        for key in ("state_dict","model_state_dict","model"):
-            if key in obj and isinstance(obj[key],dict):
-                obj=obj[key]
+        obj = torch.load(path, map_location="cpu")
+    if isinstance(obj, dict):
+        for key in ("state_dict", "model_state_dict", "model"):
+            if key in obj and isinstance(obj[key], dict):
+                obj = obj[key]
                 break
-    if not isinstance(obj,dict):
+    if not isinstance(obj, dict):
         raise TypeError("Checkpoint must contain a state_dict.")
     return obj
 
+
 def load_json(path):
-    with open(path,"r",encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
+
 def get_base_config(base_model):
-    config_path=os.path.join(base_model,"config.json")
+    config_path = os.path.join(base_model, "config.json")
     if not os.path.isfile(config_path):
         raise FileNotFoundError(config_path)
     return load_json(config_path)
 
+
 def get_safetensor_files(base_model):
-    index_path=os.path.join(base_model,"model.safetensors.index.json")
+    index_path = os.path.join(base_model, "model.safetensors.index.json")
     if os.path.isfile(index_path):
-        index=load_json(index_path)
-        files=sorted(set(index["weight_map"].values()))
-        return [os.path.join(base_model,x) for x in files]
-    files=sorted(glob.glob(os.path.join(base_model,"*.safetensors")))
+        index = load_json(index_path)
+        files = sorted(set(index["weight_map"].values()))
+        return [os.path.join(base_model, x) for x in files]
+    files = sorted(glob.glob(os.path.join(base_model, "*.safetensors")))
     if not files:
         raise FileNotFoundError(f"No safetensors files found in {base_model}")
     return files
 
-def load_base_tensor(base_model,names):
-    files=get_safetensor_files(base_model)
+
+def load_base_tensor(base_model, names):
+    files = get_safetensor_files(base_model)
     for file_path in files:
-        with safe_open(file_path,framework="pt",device="cpu") as f:
+        with safe_open(file_path, framework="pt", device="cpu") as f:
             for name in names:
                 if name in f.keys():
-                    return f.get_tensor(name).contiguous()
+                    t = f.get_tensor(name).contiguous()
+                    if name == "model.embed_tokens.weight":
+                        print(
+                            "[info] using embed_tokens as lm_head "
+                            "(tied embeddings, semantically equivalent)"
+                        )
+                    return t
     raise KeyError(f"Cannot find any tensor {names} in {base_model}")
 
+
 def get_resblock_key(key):
-    patterns=[
+    patterns = [
         r"^heads\.(\d+)\.(\d+)\.linear\.(weight|bias)$",
         r"^medusa_heads\.(\d+)\.(\d+)\.linear\.(weight|bias)$",
     ]
-    for pattern in patterns:
-        match=re.match(pattern,key)
-        if match:
-            return int(match.group(1)),int(match.group(2)),match.group(3)
+    for pat in patterns:
+        m = re.match(pat, key)
+        if m:
+            return int(m.group(1)), int(m.group(2)), m.group(3)
     return None
+
 
 def convert_state_dict(
     state_dict,
@@ -92,190 +111,234 @@ def convert_state_dict(
     hidden_size,
     vocab_size,
     base_lm_head,
+    medusa_fc_bias,
     block_prefix="blocks",
     lm_prefix="lm_heads",
 ):
-    new_state_dict={}
-    found_blocks=set()
-    expected_hidden_shape=(hidden_size,hidden_size)
-    expected_bias_shape=(hidden_size,)
+    new_state_dict = {}
+    found = set()
+    exp_w = (hidden_size, hidden_size)
+    exp_b = (hidden_size,)
 
-    if tuple(base_lm_head.shape)!=(vocab_size,hidden_size):
+    if tuple(base_lm_head.shape) != (vocab_size, hidden_size):
         raise ValueError(
-            f"Base lm_head shape mismatch: "
-            f"actual={tuple(base_lm_head.shape)}, "
-            f"expected={(vocab_size,hidden_size)}"
+            f"Base lm_head shape mismatch: {tuple(base_lm_head.shape)} "
+            f"!= {(vocab_size, hidden_size)}"
         )
 
-    for key,value in state_dict.items():
+    for key, value in state_dict.items():
         if not torch.is_tensor(value):
             continue
-
-        parsed=get_resblock_key(key)
+        parsed = get_resblock_key(key)
         if parsed is None:
             if key.startswith("heads.") or key.startswith("medusa_heads."):
                 raise ValueError(f"Unsupported checkpoint parameter: {key}")
             raise ValueError(f"Unexpected checkpoint parameter: {key}")
 
-        head_id,layer_id,param_name=parsed
-
-        if head_id>=num_heads:
-            raise ValueError(f"Unexpected head index: {head_id}")
-        if layer_id>=resblock_layers:
-            raise ValueError(f"Unexpected ResBlock layer index: {layer_id}")
-
-        expected_shape=expected_hidden_shape if param_name=="weight" else expected_bias_shape
-        if tuple(value.shape)!=expected_shape:
+        hid, lid, pname = parsed
+        if hid >= num_heads:
+            raise ValueError(f"Unexpected head index: {hid}")
+        if lid >= resblock_layers:
             raise ValueError(
-                f"Shape mismatch for {key}: "
-                f"actual={tuple(value.shape)}, "
-                f"expected={expected_shape}"
+                f"Unexpected layer index: {lid} "
+                f"(resblock_layers={resblock_layers})"
             )
 
-        new_key=f"{block_prefix}.{head_id}.{layer_id}.linear.{param_name}"
+        # 结构一致性：配置声明无 bias，但 ckpt 出现 bias -> 报错
+        if pname == "bias" and not medusa_fc_bias:
+            raise ValueError(
+                f"Checkpoint has bias ({key}) but medusa_fc_bias=False "
+                f"in training config."
+            )
+
+        exp = exp_w if pname == "weight" else exp_b
+        if tuple(value.shape) != exp:
+            raise ValueError(
+                f"Shape mismatch {key}: {tuple(value.shape)} != {exp}"
+            )
+
+        # >>> vLLM 0.27.1 FINAL name (no legacy remap needed) <<<
+        new_key = f"{block_prefix}.{hid}.layers.{lid}.{pname}"
         if new_key in new_state_dict:
             raise ValueError(f"Duplicate weight: {new_key}")
+        new_state_dict[new_key] = value.detach().contiguous().cpu()
+        found.add((hid, lid, pname))
 
-        new_state_dict[new_key]=value.detach().contiguous().cpu()
-        found_blocks.add((head_id,layer_id,param_name))
-
-    expected_blocks={
-        (head_id,layer_id,param_name)
-        for head_id in range(num_heads)
-        for layer_id in range(resblock_layers)
-        for param_name in ("weight","bias")
+    # completeness：按 medusa_fc_bias 决定是否需要 bias
+    expected = {
+        (h, l, p)
+        for h in range(num_heads)
+        for l in range(resblock_layers)
+        for p in (("weight", "bias") if medusa_fc_bias else ("weight",))
     }
+    if found != expected:
+        missing = sorted(expected - found)
+        extra = sorted(found - expected)
+        raise ValueError(f"ResBlock param mismatch: missing={missing} extra={extra}")
 
-    if found_blocks!=expected_blocks:
-        missing=sorted(expected_blocks-found_blocks)
-        extra=sorted(found_blocks-expected_blocks)
-        raise ValueError(f"ResBlock parameter mismatch: missing={missing}, extra={extra}")
+    max_lid = max(l for (_, l, _) in found)
+    if max_lid >= resblock_layers:
+        raise ValueError(
+            f"ckpt max layer {max_lid} >= resblock_layers {resblock_layers}"
+        )
 
     print("ResBlock conversion successful.")
+    print(f"  medusa_fc_bias={medusa_fc_bias}")
+    print(f"  bias tensors written: {sum(1 for *_ , p in found if p=='bias')}")
 
-    for head_id in range(num_heads):
-        lm_key=f"{lm_prefix}.{head_id}.weight"
-        new_state_dict[lm_key]=base_lm_head.detach().contiguous().cpu()
-
-    print("Base lm_head copied to every Medusa head.")
-    print(f"Copied lm_head tensors: {num_heads}")
-    print(f"Output vocabulary projection shape: {tuple(base_lm_head.shape)}")
+    # per-head lm_heads (original_lm_head=False)
+    for hid in range(num_heads):
+        new_state_dict[f"{lm_prefix}.{hid}.weight"] = (
+            base_lm_head.detach().contiguous().cpu()
+        )
+    print(f"Copied lm_head -> {lm_prefix}.{{0..{num_heads-1}}}.weight")
 
     return new_state_dict
 
-def verify_base_model(base_model,hidden_size,vocab_size):
+
+def verify_base_model(base_model, hidden_size, vocab_size):
     if not base_model:
-        raise ValueError("--base_model is required for this training structure.")
-
-    base_config=get_base_config(base_model)
-    base_hidden=base_config.get("hidden_size")
-    base_vocab=base_config.get("vocab_size")
-
-    if base_hidden!=hidden_size:
-        raise ValueError(f"Backbone hidden_size mismatch: {base_hidden} != {hidden_size}")
-    if base_vocab!=vocab_size:
-        raise ValueError(f"Backbone vocab_size mismatch: {base_vocab} != {vocab_size}")
-
+        raise ValueError("--base_model is required.")
+    cfg = get_base_config(base_model)
+    bh, bv = cfg.get("hidden_size"), cfg.get("vocab_size")
+    if bh != hidden_size:
+        raise ValueError(f"Backbone hidden_size mismatch: {bh} != {hidden_size}")
+    if bv != vocab_size:
+        raise ValueError(f"Backbone vocab_size mismatch: {bv} != {vocab_size}")
     print("Backbone configuration verified.")
-    return base_config
+    return cfg
+
 
 def main():
-    parser=argparse.ArgumentParser(description="Convert Qwen3 Medusa ResBlocks to vLLM format")
-    parser.add_argument("--checkpoint_dir",required=True)
-    parser.add_argument("--output_dir",required=True)
-    parser.add_argument("--base_model",required=True)
-    parser.add_argument("--block_prefix",default="blocks",choices=("blocks","heads"))
-    parser.add_argument("--lm_prefix",default="lm_heads")
-    args=parser.parse_args()
+    parser = argparse.ArgumentParser(
+        description="Convert Qwen3 Medusa -> vLLM 0.27.1 (blocks.{h}.layers.{l}.*)"
+    )
+    parser.add_argument("--checkpoint_dir", required=True)
+    parser.add_argument("--output_dir", required=True)
+    parser.add_argument("--base_model", required=True)
+    # 修改 1：锁定 block_prefix，避免误传
+    parser.add_argument(
+        "--block_prefix",
+        default="blocks",
+        choices=["blocks"],
+        help="Locked to 'blocks' (vLLM 0.27.1 ResidualBlock naming).",
+    )
+    parser.add_argument("--lm_prefix", default="lm_heads")
+    args = parser.parse_args()
 
-    os.makedirs(args.output_dir,exist_ok=True)
+    os.makedirs(args.output_dir, exist_ok=True)
 
-    train_config_path=os.path.join(args.checkpoint_dir,"medusa_config.json")
-    if not os.path.isfile(train_config_path):
-        raise FileNotFoundError(train_config_path)
+    tcfg_path = os.path.join(args.checkpoint_dir, "medusa_config.json")
+    if not os.path.isfile(tcfg_path):
+        raise FileNotFoundError(tcfg_path)
+    tcfg = load_json(tcfg_path)
+    num_heads = int(tcfg["num_heads"])
+    hidden_size = int(tcfg["hidden_size"])
+    resblock_layers = int(tcfg.get("resblock_layers", 1))
 
-    train_config=load_json(train_config_path)
-    num_heads=int(train_config["num_heads"])
-    hidden_size=int(train_config["hidden_size"])
-    resblock_layers=int(train_config.get("resblock_layers",1))
+    # 修改 3：从训练配置读取 medusa_fc_bias，不再硬编码
+    # V9 训练侧保存 medusa_config.json 时应包含 "medusa_fc_bias": true
+    medusa_fc_bias = bool(tcfg.get("medusa_fc_bias", True))
+    if "medusa_fc_bias" not in tcfg:
+        print(
+            "[warn] medusa_config.json has no 'medusa_fc_bias'; "
+            "defaulting to True (V9 training uses bias=True). "
+            "Recommend adding 'medusa_fc_bias' to training config."
+        )
 
-    base_config=verify_base_model(
+    base_cfg = verify_base_model(
         args.base_model,
         hidden_size,
         int(get_base_config(args.base_model)["vocab_size"]),
     )
+    vocab_size = int(base_cfg["vocab_size"])
 
-    vocab_size=int(base_config["vocab_size"])
-    base_lm_head=load_base_tensor(
+    base_lm_head = load_base_tensor(
         args.base_model,
-        ("lm_head.weight","model.lm_head.weight","model.embed_tokens.weight"),
+        ("lm_head.weight", "model.lm_head.weight", "model.embed_tokens.weight"),
     )
-
-    if tuple(base_lm_head.shape)!=(vocab_size,hidden_size):
-        raise ValueError(
-            f"Unexpected base lm_head shape: {tuple(base_lm_head.shape)}"
-        )
+    if tuple(base_lm_head.shape) != (vocab_size, hidden_size):
+        raise ValueError(f"Unexpected lm_head shape: {tuple(base_lm_head.shape)}")
 
     print("\nTraining configuration:")
     print(f"  num_heads: {num_heads}")
     print(f"  resblock_layers: {resblock_layers}")
     print(f"  hidden_size: {hidden_size}")
     print(f"  vocab_size: {vocab_size}")
-    print(f"  block_prefix: {args.block_prefix}")
+    print(f"  medusa_fc_bias: {medusa_fc_bias} (from training config)")
+    print(f"  block_prefix: {args.block_prefix} (locked)")
     print(f"  lm_prefix: {args.lm_prefix}")
 
-    ckpt_path=os.path.join(args.checkpoint_dir,"medusa_heads_best.pt")
+    ckpt_path = os.path.join(args.checkpoint_dir, "medusa_heads_best.pt")
     if not os.path.isfile(ckpt_path):
         raise FileNotFoundError(ckpt_path)
+    sd = load_checkpoint(ckpt_path)
 
-    state_dict=load_checkpoint(ckpt_path)
+    print("\nOriginal keys (first 20):")
+    for k in list(sd.keys())[:20]:
+        v = sd[k]
+        print(f"  {k}: {tuple(v.shape) if torch.is_tensor(v) else type(v)}")
 
-    print("\nOriginal checkpoint keys:")
-    for key in list(state_dict.keys())[:20]:
-        value=state_dict[key]
-        print(f"  {key}: {tuple(value.shape) if torch.is_tensor(value) else type(value)}")
-
-    new_state_dict=convert_state_dict(
-        state_dict=state_dict,
+    new_sd = convert_state_dict(
+        state_dict=sd,
         num_heads=num_heads,
         resblock_layers=resblock_layers,
         hidden_size=hidden_size,
         vocab_size=vocab_size,
         base_lm_head=base_lm_head,
+        medusa_fc_bias=medusa_fc_bias,
         block_prefix=args.block_prefix,
         lm_prefix=args.lm_prefix,
     )
 
-    output_weights=os.path.join(args.output_dir,"model.safetensors")
-    save_file(new_state_dict,output_weights)
-    print(f"\nSaved: {output_weights}")
+    # 打印输出键样例，便于与 vLLM named_parameters() 肉眼比对
+    sample = [k for k in new_sd.keys() if k.startswith("blocks.")][:6]
+    print("\nSample output keys:")
+    for k in sample:
+        print(f"  {k}: {tuple(new_sd[k].shape)}")
 
-    vllm_config={
-        "model_type":"medusa",
-        "architectures":["MedusaModel"],
-        "hidden_size":hidden_size,
-        "vocab_size":vocab_size,
-        "num_heads":num_heads,
-        "num_hidden_layers":resblock_layers,
-        "max_paths":64,
-        "topk":10,
-        "truncated_vocab_size":vocab_size,
-        "base_model_name_or_path":args.base_model,
-        "medusa_offset":"i+2",
-        "medusa_head_type":"resblock",
+    out_w = os.path.join(args.output_dir, "model.safetensors")
+    if os.path.exists(out_w):
+        print(f"[warn] overwriting {out_w}")
+    save_file(new_sd, out_w)
+    print(f"\nSaved: {out_w}")
+
+    # vLLM 0.27.1 Medusa config
+    # architectures 用 "MedusaModel"（MedusaConfig 默认 architecture 字段，
+    # 与 Python 类名 Medusa 不是一回事）
+    vllm_config = {
+        "model_type": "medusa",
+        "architectures": ["MedusaModel"],
+        "hidden_size": hidden_size,
+        "vocab_size": vocab_size,
+        "num_heads": num_heads,
+        "num_hidden_layers": resblock_layers,
+        "max_paths": 64,
+        "topk": 10,
+        "truncated_vocab_size": vocab_size,
+        "medusa_fc_bias": medusa_fc_bias,   # 来自训练配置，vLLM 据此建 Linear(bias=...)
+        "original_lm_head": False,          # 使用每头独立 lm_heads.*
+        "base_model_name_or_path": args.base_model,
+        # 以下为自定义记录，非 vLLM 官方推理开关：
+        "medusa_offset": "i+2",
+        "medusa_head_type": "resblock",
     }
+    out_cfg = os.path.join(args.output_dir, "config.json")
+    with open(out_cfg, "w", encoding="utf-8") as f:
+        json.dump(vllm_config, f, indent=2, ensure_ascii=False)
+    print(f"Saved: {out_cfg}")
 
-    output_config=os.path.join(args.output_dir,"config.json")
-    with open(output_config,"w",encoding="utf-8") as f:
-        json.dump(vllm_config,f,indent=2,ensure_ascii=False)
+    print("\nConversion completed.")
+    print(f"  heads={num_heads}, layers/head={resblock_layers}, "
+          f"medusa_fc_bias={medusa_fc_bias}")
+    print(f"  weight file: {out_w}")
+    print("  Verify in vLLM: named_parameters() should show")
+    print("    blocks.{h}.layers.{l}.weight"
+          + (" / .bias" if medusa_fc_bias else "")
+          + "  and  lm_heads.{h}.weight")
 
-    print(f"Saved: {output_config}")
-    print("\nConversion completed successfully.")
-    print(f"Number of Heads: {num_heads}")
-    print(f"ResBlock layers: {resblock_layers}")
-    print(f"Output directory: {args.output_dir}")
 
-if __name__=="__main__":
+if __name__ == "__main__":
     main()
 
 
